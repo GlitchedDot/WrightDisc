@@ -18,6 +18,16 @@
     --ss-gray-dark: #5f5f5f;
     --ss-text: #14141c;
     --bad: #c81e1e;
+    /* Aero glass gradient stops ("r,g,b" triplets) for .window /
+       .wdwin. These defaults ARE the values the glass rules always
+       used; a Settings → Window glass tint replaces them via
+       inline properties on <html> (see the pre-paint script and
+       applyAeroColor in app.js). No tint stored = these = the
+       historical appearance, untouched. */
+    --glass-hi: 160,205,245;
+    --glass-lo: 110,165,225;
+    --glass-hi-b: 180,220,255;
+    --glass-lo-b: 110,170,235;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
@@ -47,7 +57,7 @@
     display: grid; grid-template-rows: auto minmax(0, 1fr);
     padding: 0 8px 8px;
     border-radius: 8px;
-    background: linear-gradient(180deg, rgba(160,205,245,.92), rgba(110,165,225,.9));
+    background: linear-gradient(180deg, rgba(var(--glass-hi),.92), rgba(var(--glass-lo),.9));
     box-shadow:
       0 0 0 1px rgba(0,0,0,.65),
       inset 0 0 0 1px rgba(255,255,255,.6),
@@ -55,7 +65,7 @@
   }
   @supports (backdrop-filter: blur(1px)) {
     .window {
-      background: linear-gradient(180deg, rgba(180,220,255,.55), rgba(110,170,235,.5));
+      background: linear-gradient(180deg, rgba(var(--glass-hi-b),.55), rgba(var(--glass-lo-b),.5));
       backdrop-filter: blur(12px) saturate(1.5);
       -webkit-backdrop-filter: blur(12px) saturate(1.5);
     }
@@ -188,12 +198,39 @@
   .panefoot .spacer { flex: 1; }
 
   /* ---- library (left) ---- */
-  #drop {
+  #drop, #dropMain {
     margin: 0.2em 0.7em 0.7em; border: 2px dashed #7d84c4; border-radius: 6px;
     background: var(--ss-lav-light); color: #3c4170; text-align: center;
     padding: 1.1em 0.8em; transition: all .15s ease;
   }
-  #drop.over { border-color: #2a1a7e; background: #eef0ff; color: #191970; }
+  #drop.over, #dropMain.over { border-color: #2a1a7e; background: #eef0ff; color: #191970; }
+  /* One Win7-styled "Add music…" button per drop zone
+     (Corrections round 2): the button itself wears the global
+     Aero button style; its popup menu is a Win7 menu — pale
+     glass-white, slate edge, items that light up Aero blue.
+     The native file inputs it drives are hidden. */
+  .addwrap { position: relative; display: inline-block; margin-top: 0.5em; }
+  .addmenu {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    top: calc(100% + 4px); z-index: 60; min-width: 158px; padding: 3px;
+    background: linear-gradient(180deg, #fbfcfd, #eef2f6);
+    border: 1px solid #707c88; border-radius: 4px; text-align: left;
+    box-shadow: 0 4px 14px rgba(10, 25, 50, .35), inset 0 0 0 1px rgba(255,255,255,.7);
+  }
+  .addmenu[hidden] { display: none; }
+  .addmenu button {
+    display: block; width: 100%; text-align: left; padding: 0.34em 0.8em;
+    background: transparent; border: 1px solid transparent; box-shadow: none;
+  }
+  .addmenu button:hover:not(:disabled) {
+    border-color: #99d1f7;
+    background: linear-gradient(180deg, #ecf7fe 0%, #d8eefb 45%, #bde2f7 50%, #a6d6f4 100%);
+    box-shadow: none;
+  }
+  .addmenu button:active:not(:disabled) {
+    background: linear-gradient(180deg, #c9e6f7, #a4d2f1);
+    box-shadow: inset 0 1px 4px rgba(23,67,110,.4);
+  }
   /* Groups and tracks in a Windows 7 Explorer-list style
      (GlitchedDot, 2026-11-05): white cards, glassy header strips,
      borderless fields that light up on hover/focus. */
@@ -535,7 +572,168 @@
   @media (max-width: 760px) {
     .panels { flex-direction: column; }
   }
+
+  /* ---- app toolbar (Playlist / Settings window buttons) ---- */
+  .apptoolbar { display: flex; gap: 0.6em; align-items: center; margin: 0.2em 0 0.9em; }
+  .apptoolbar .spacer { flex: 1; }
+  .apptoolbar small { color: #b9bef5; }
+
+  /* ---- in-page Aero windows (Playlist / Settings) ---- */
+  .wdwin {
+    position: fixed; z-index: 120;
+    display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+    padding: 0 8px 8px;
+    border-radius: 8px;
+    background: linear-gradient(180deg, rgba(var(--glass-hi),.92), rgba(var(--glass-lo),.9));
+    box-shadow:
+      0 0 0 1px rgba(0,0,0,.65),
+      inset 0 0 0 1px rgba(255,255,255,.6),
+      0 8px 26px rgba(0,0,0,.55);
+  }
+  @supports (backdrop-filter: blur(1px)) {
+    .wdwin {
+      background: linear-gradient(180deg, rgba(var(--glass-hi-b),.55), rgba(var(--glass-lo-b),.5));
+      backdrop-filter: blur(12px) saturate(1.5);
+      -webkit-backdrop-filter: blur(12px) saturate(1.5);
+    }
+  }
+  .wdwin::before {
+    content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+    background: linear-gradient(115deg, rgba(255,255,255,.35) 0%, rgba(255,255,255,.08) 28%, transparent 29%, transparent 55%, rgba(255,255,255,.12) 56%, transparent 80%);
+  }
+  .wdwin[hidden] { display: none; }
+  .wdwin .titlebar { cursor: default; }
+  .wdwin-body {
+    position: relative; z-index: 1; min-height: 0;
+    background: linear-gradient(180deg, var(--ss-blue-2), var(--ss-blue) 240px, var(--ss-blue));
+    border: 1px solid rgba(0,0,0,.55);
+    box-shadow: 0 0 0 1px rgba(255,255,255,.5);
+    overflow: auto; padding: 0.7em;
+  }
+  .wdwin-body.light { background: var(--ss-pane); }
+  .wdwin-body .pane.left { flex: none; min-height: 100%; }
+  /* resize handles */
+  .wdwin-rz { position: absolute; z-index: 6; }
+  .rz-n { top: -4px; left: 12px; right: 12px; height: 8px; cursor: ns-resize; }
+  .rz-s { bottom: -4px; left: 12px; right: 12px; height: 8px; cursor: ns-resize; }
+  .rz-e { right: -4px; top: 12px; bottom: 12px; width: 8px; cursor: ew-resize; }
+  .rz-w { left: -4px; top: 12px; bottom: 12px; width: 8px; cursor: ew-resize; }
+  .rz-ne { top: -5px; right: -5px; width: 14px; height: 14px; cursor: nesw-resize; }
+  .rz-sw { bottom: -5px; left: -5px; width: 14px; height: 14px; cursor: nesw-resize; }
+  .rz-nw { top: -5px; left: -5px; width: 14px; height: 14px; cursor: nwse-resize; }
+  .rz-se { bottom: -5px; right: -5px; width: 14px; height: 14px; cursor: nwse-resize; }
+  /* the main window gets the same resize handles (added by JS);
+     they hide while it is maximized or rolled up */
+  .window.maxed .wdwin-rz, .window.rolled .wdwin-rz { display: none; }
+  /* the thin overall-progress line just above the window's
+     bottom edge: green while encoding, blue while authoring */
+  .wdwin-overall {
+    position: relative; z-index: 1;
+    height: 6px; margin-top: 6px; border-radius: 3px; overflow: hidden;
+    background: rgba(10, 20, 40, .45);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,.5);
+  }
+  .wdwin-overall-fill {
+    height: 100%; width: 0%;
+    background: linear-gradient(180deg, #c4ec9e, #7ac74f 45%, #5da332 55%, #79c14e);
+    transition: width .15s linear;
+  }
+  .wdwin-overall[data-phase="auth"] .wdwin-overall-fill {
+    background: linear-gradient(180deg, #bcd9f7, #5b9bd5 45%, #2f6fb3 55%, #4a90d9);
+  }
+
+  /* ---- per-track bitrate controls ---- */
+  .brcell select {
+    height: 19px; font-size: 0.78em; margin-right: 2px;
+    padding: 0 1.3em 0 0.3em; background-position: right 0.35em center;
+    vertical-align: middle;
+  }
+  .brcell .brmode { width: 86px; }
+  .brcell .brrung { width: 58px; }
+  .brcell select:disabled { opacity: .5; }
+  .brmeta { font-size: 0.78em; color: #40607c; margin-top: 2px; display: flex; gap: 0.6em; }
+  .donemark { display: none; color: #2e7d32; font-weight: bold; }
+  tr.done .donemark { display: inline; }
+  .group.drop-end { box-shadow: inset 0 -3px 0 #2f7fc4, 0 1px 3px rgba(20, 50, 90, .18); }
+
+  /* ---- Settings window ---- */
+  .settings-body { display: flex; flex-direction: column; gap: 0.9em; }
+  .setgroup {
+    background: #fff; border: 1px solid #9db2c4; border-radius: 5px;
+    padding: 0.6em 0.7em; box-shadow: 0 1px 3px rgba(20, 50, 90, .18);
+  }
+  .sethead { font-weight: bold; color: #17324e; margin-bottom: 0.4em; }
+  .setrow { display: flex; align-items: center; gap: 0.7em; margin: 0.35em 0; flex-wrap: wrap; }
+  .setrow > span:first-child { min-width: 104px; color: #333; }
+  /* Windows 7 style On/Off toggle */
+  .win7switch {
+    width: 76px; height: 25px; border-radius: 13px; padding: 0; position: relative; flex: none;
+    background: linear-gradient(180deg, #f4f4f4, #cfcfcf);
+    border: 1px solid #707c88;
+    box-shadow: inset 0 1px 3px rgba(0,0,0,.18);
+  }
+  .win7switch .knob {
+    position: absolute; top: 2px; left: 2px; width: 32px; height: 19px; border-radius: 10px;
+    background: linear-gradient(180deg, #fcfdfe 0%, #eff3f7 45%, #e1e8ef 50%, #d3dde6 100%);
+    border: 1px solid #707c88;
+    box-shadow: 0 1px 2px rgba(20,45,75,.25);
+    transition: left .18s ease;
+  }
+  .win7switch .switchtext {
+    position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: flex-end; padding-right: 10px; font-size: 0.82em; color: #555;
+  }
+  .win7switch[aria-checked="true"] {
+    background: linear-gradient(180deg, #a5d98a, #5da332);
+    border-color: #3f7a24;
+  }
+  .win7switch[aria-checked="true"] .knob { left: 40px; }
+  .win7switch[aria-checked="true"] .switchtext {
+    justify-content: flex-start; padding: 0 0 0 10px; color: #fff;
+  }
+  /* the pattern field slides + fades in below the toggle */
+  #patFieldWrap {
+    max-height: 0; opacity: 0; overflow: hidden; margin-top: 0;
+    transition: max-height .28s ease, opacity .28s ease, margin-top .28s ease;
+  }
+  #patFieldWrap.open { max-height: 140px; opacity: 1; margin-top: 0.45em; }
+  #patInput { width: 100%; padding: 0.35em 0.5em; }
+  #patFieldWrap small { display: block; margin-top: 0.35em; }
+  /* Window glass swatches (Win7 Personalization style) */
+  .swatches { gap: 6px; }
+  .swatch {
+    width: 27px; height: 27px; border-radius: 4px; padding: 0; cursor: pointer; flex: none;
+    border: 1px solid rgba(0,0,0,.5);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.55), inset 0 -12px 14px rgba(255,255,255,.22);
+  }
+  .swatch.sel { outline: 2px solid #2f6fb3; outline-offset: 1px; }
+  #aeroCustom { width: 54px; height: 27px; padding: 1px; flex: none; }
+  #aeroIntensity { flex: 1; min-width: 90px; accent-color: #2f6fb3; }
+  #aeroIntensityVal { flex: none; min-width: 2.6em; text-align: right; color: #40607c; }
+  #setGroupBase, #setDiscName { flex: 1; min-width: 140px; padding: 0.35em 0.5em; }
+  #blankCustomMB { width: 6.5em; padding: 0.3em 0.4em; }
+  #blankCustomInfo { color: #40607c; font-size: 0.9em; }
+  @media (prefers-reduced-motion: reduce) {
+    #patFieldWrap, .win7switch .knob, .wdwin-overall-fill { transition: none; }
+  }
 </style>
+<script>
+// Pre-paint: apply a saved Aero glass tint (Settings → Window
+// glass) before the first frame, so tinted windows never flash
+// the default blue. app.js owns the tint derivation; this only
+// applies the gradient stops it stored. No stops stored = the
+// :root defaults in the stylesheet = the historical glass.
+try {
+  var wdSettings = JSON.parse(localStorage.getItem("wrightdisc-settings-v1"));
+  if (wdSettings && wdSettings.aeroStops) {
+    var wdRoot = document.documentElement.style;
+    wdRoot.setProperty("--glass-hi", wdSettings.aeroStops.hi);
+    wdRoot.setProperty("--glass-lo", wdSettings.aeroStops.lo);
+    wdRoot.setProperty("--glass-hi-b", wdSettings.aeroStops.hiB);
+    wdRoot.setProperty("--glass-lo-b", wdSettings.aeroStops.loB);
+  }
+} catch (e) { /* storage unavailable: default glass */ }
+</script>
 </head>
 <body>
 <div class="window" id="win">
@@ -576,18 +774,24 @@
 
   <p class="subtitle">Add songs to My Library, arrange them into groups, and write them to an ATRAC CD image. Everything happens in this page — nothing is uploaded anywhere.</p>
 
+  <div class="apptoolbar">
+    <button id="openPlaylist" title="Open the playlist window — add songs and arrange the groups">Playlist</button>
+    <button id="openSettings" title="Open settings — wallpaper, encoder, output filename">Settings</button>
+    <span class="spacer"></span>
+    <small>The Playlist window shows this same library — edits sync both ways.</small>
+  </div>
+
   <div class="panels">
-    <section class="pane left">
-      <div class="panehead"><span>My Library</span><span class="free" id="libInfo"></span></div>
-      <div id="drop">Drag audio files or a folder here, or pick files <input type="file" id="picker" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.aif,.aiff"> or a folder <input type="file" id="folderPicker" webkitdirectory> <small>(folders are searched up to 2 levels deep)</small></div>
-      <div id="groups"></div>
+    <section class="pane left" id="libraryPane">
+      <div class="panehead"><span>My Library</span><span class="free" id="libInfoMain"></span></div>
+      <div id="dropMain">Drag audio files or a folder here, or<br><span class="addwrap"><button type="button" class="addmusic" id="addBtnMain" aria-haspopup="menu" aria-expanded="false">Add music… ▾</button><span class="addmenu" id="addMenuMain" role="menu" hidden><button type="button" role="menuitem" data-add="files">Files…</button><button type="button" role="menuitem" data-add="folder">Folder…</button></span></span><input type="file" id="pickerMain" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.aif,.aiff" hidden><input type="file" id="folderPickerMain" webkitdirectory hidden><br><small>(folders are searched up to 2 levels deep)</small></div>
+      <div id="groupsMain"></div>
       <div class="panefoot">
-        <button id="addGroup">+ Add group</button>
+        <button id="addGroupMain">+ Add group</button>
         <span class="spacer"></span>
         <span><small>Groups become the disc's playlists.</small></span>
       </div>
     </section>
-
     <section class="pane right">
       <div class="panehead"><span>ATRAC CD</span><span class="free">Drive: ISO image</span></div>
       <div class="discarea">
@@ -630,6 +834,12 @@
           </label>
           <div id="meterWrap"><div id="meter"></div></div>
         </div>
+        <div class="line" id="blankCustomRow" hidden>
+          <label>Custom size:
+            <input type="number" id="blankCustomMB" min="1" step="any"> MB
+          </label>
+          <span id="blankCustomInfo"></span>
+        </div>
         <div class="line">
           <label>Laser position:
             <select id="laserPos">
@@ -653,6 +863,10 @@
         <div class="line" style="justify-content: center;">
           <button id="clearImport" hidden>✕ Clear imported disc</button>
         </div>
+        <div class="line" id="resumeRow" hidden style="justify-content: center;">
+          <button id="resumeBuild" hidden></button>
+          <button id="discardBuild" hidden>Discard</button>
+        </div>
         <div class="line">
           <button id="cleanExport" disabled title="Download copies of the current tracks with every ID3v2 tag (album art included) stripped and only an ID3v1.1 tag written. Your original files are never touched.">Export cleaned MP3s (.zip)</button>
         </div>
@@ -666,7 +880,7 @@
   </div>
 
   <footer><small>The jewel-case moment is a love letter to <a href="https://github.com/annnguyentt/vibe-coding/tree/main/cd-case">Ann Nguyen's WebGL cd-case</a> — go look at the real thing, it's beautiful. Skin: a tribute to SonicStage, from GlitchedDot's own screenshots. Window and wallpapers: Claude's Aero glass, from the burn-aero mock.</small><br>
-  <small>Wallpaper: </small><select id="wall"></select><input type="file" id="wallFile" accept="image/*" hidden> <small>· build 2026-11-08.public5</small> <small id="visitCount"></small></footer>
+  <small>· build 2026-11-08.public5</small> <small id="visitCount"></small></footer>
 </div>
   </div>
 </div>
@@ -687,6 +901,97 @@
     } catch (e) { /* no counter, no problem */ }
   })();
 </script>
+<div class="wdwin" id="playlistWin" role="dialog" aria-label="Playlist window" hidden>
+  <div class="titlebar">
+    <div class="app-icon"></div>
+    <div class="title">My Library — Playlist</div>
+    <div class="wbtns">
+      <button class="wbtn close wdwin-close" title="Close" aria-label="Close playlist window">
+        <svg viewBox="0 0 10 10"><path d="M1.6 1.6l6.8 6.8M8.4 1.6l-6.8 6.8" stroke="#fff" stroke-width="2" stroke-linecap="square"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="wdwin-body">
+    <section class="pane left">
+      <div class="panehead"><span>My Library</span><span class="free" id="libInfo"></span></div>
+      <div id="drop">Drag audio files or a folder here, or<br><span class="addwrap"><button type="button" class="addmusic" id="addBtn" aria-haspopup="menu" aria-expanded="false">Add music… ▾</button><span class="addmenu" id="addMenu" role="menu" hidden><button type="button" role="menuitem" data-add="files">Files…</button><button type="button" role="menuitem" data-add="folder">Folder…</button></span></span><input type="file" id="picker" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.aif,.aiff" hidden><input type="file" id="folderPicker" webkitdirectory hidden><br><small>(folders are searched up to 2 levels deep)</small></div>
+      <div id="groups"></div>
+      <div class="panefoot">
+        <button id="addGroup">+ Add group</button>
+        <span class="spacer"></span>
+        <span><small>Groups become the disc's playlists.</small></span>
+      </div>
+    </section>
+  </div>
+  <div class="wdwin-overall" id="overallProgress" data-phase="enc"><div class="wdwin-overall-fill" id="overallFill"></div></div>
+</div>
+
+<div class="wdwin" id="settingsWin" role="dialog" aria-label="Settings window" hidden>
+  <div class="titlebar">
+    <div class="app-icon"></div>
+    <div class="title">Settings</div>
+    <div class="wbtns">
+      <button class="wbtn close wdwin-close" title="Close" aria-label="Close settings window">
+        <svg viewBox="0 0 10 10"><path d="M1.6 1.6l6.8 6.8M8.4 1.6l-6.8 6.8" stroke="#fff" stroke-width="2" stroke-linecap="square"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="wdwin-body light settings-body">
+  
+    <div class="setgroup">
+      <div class="sethead">Naming</div>
+      <label class="setrow"><span>Disc name</span><input type="text" id="setDiscName" placeholder="ATRAC CD"></label>
+      <small>The name shown on the disc itself, and what {title} in the filename pattern falls back to when no group name applies. Blank = “ATRAC CD”.</small>
+      <label class="setrow"><span>New group name</span><input type="text" id="setGroupBase" placeholder="Group"></label>
+      <small>New groups are named “Group 1”, “Group 2”, … — change the base and they become “Mix 1”, “Mix 2”, …. Folders you add keep the folder's own name.</small>
+    </div>
+    <div class="setgroup">
+      <div class="sethead">Encoder</div>
+      <label class="setrow"><span>Mode</span>
+        <select id="setMode">
+          <option value="default">Default — one bitrate for all tracks</option>
+          <option value="uniform">Uniform fill — highest bitrate that fits</option>
+          <option value="mixed">Mixed fill — tracks climb a range</option>
+        </select>
+      </label>
+      <label class="setrow" id="setDefaultRow"><span>Bitrate</span><select id="setDefaultRung"></select></label>
+      <div class="setrow" id="setMixedRow">
+        <span>Fill range</span>
+        <label>Min <select id="setMinRung"></select></label>
+        <label>Max <select id="setMaxRung"></select></label>
+      </div>
+    </div>
+    <div class="setgroup">
+      <div class="sethead">Performance</div>
+      <label class="setrow"><span>Encode workers</span><select id="setEncWorkers"></select></label>
+      <label class="setrow"><span>Author workers</span><select id="setAuthWorkers"></select></label>
+      <small id="workerInfo"></small>
+    </div>
+    <div class="setgroup">
+      <div class="sethead">Output</div>
+      <div class="setrow">
+        <span>Filename pattern</span>
+        <button id="patToggle" class="win7switch" role="switch" aria-checked="false" title="Use a filename pattern for the ISO"><span class="knob"></span><span class="switchtext">Off</span></button>
+      </div>
+      <div id="patFieldWrap">
+        <input type="text" id="patInput" placeholder="{title} - {date}">
+        <small>Tokens: <b>{title}</b> = first group's name (or the Disc name from Naming, when no group name applies) · <b>{date}</b> = build date (YYYY-MM-DD). “.iso” is added if the pattern doesn't end with it. Off = the usual atrac-disc.iso.</small>
+      </div>
+    </div>
+    <div class="setgroup">
+      <div class="sethead">Window glass</div>
+      <div class="setrow swatches" id="aeroSwatches" role="group" aria-label="Aero glass color"></div>
+      <label class="setrow"><span>Custom color</span><input type="color" id="aeroCustom" value="#7a4fd0"></label>
+      <label class="setrow"><span>Color intensity</span><input type="range" id="aeroIntensity" min="0" max="100" step="1" value="100" aria-label="Glass color intensity"><span id="aeroIntensityVal">100%</span></label>
+      <small>Tints the glass frames of every window — title bars and borders. “Default” is the original blue glass, exactly as it has always been; “Clear” is neutral frosted glass with no color at all. The intensity slider fades the glass color toward Clear, Default included — 100% is the full color, 0% is Clear itself.</small>
+    </div>
+    <div class="setgroup">
+      <div class="sethead">Wallpaper</div>
+      <label class="setrow"><span>Desktop wallpaper</span><select id="setWall"></select></label>
+      <input type="file" id="wallFile" accept="image/*" hidden>
+    </div></div>
+</div>
+
 <div id="dragLayer"><div id="dragShadow"></div></div>
 </body>
 </html>

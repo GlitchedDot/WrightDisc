@@ -3,7 +3,7 @@
 // recipe values: disc_id_a carries the ICV, disc_id_b the DiscID.
 export const TOC_HEADER_LEN = 0x900;
 export const PLF_SIZE = 2176;
-const FORMAT_MAGIC = [0x01, 0x00, 0x28, 0x2e];
+import { streamDescriptor } from "./header.js";
 const SAMPLES_PER_FRAME = 2048;
 const SAMPLE_RATE = 44100;
 
@@ -12,7 +12,8 @@ export function framesToSeconds(frames) {
 }
 
 // spec: {frameCounts: number[], groups: [[first,last],...] (1-based
-// inclusive), icv: Uint8Array(8), discId: Uint8Array(16)}
+// inclusive), icv: Uint8Array(8), discId: Uint8Array(16),
+// frameSizes?: number[] (per track; default 376 = 64 kbps each)}
 export function writeToc(spec) {
   const n = spec.frameCounts.length;
   const totalSeconds = spec.frameCounts.reduce((a, fc) => a + framesToSeconds(fc), 0);
@@ -49,7 +50,7 @@ export function writeToc(spec) {
     out[off + 2] = (num >> 8) & 0xff;
     out[off + 3] = num & 0xff;
     out[off + 4] = group;
-    out.set(FORMAT_MAGIC, off + 8);
+    out.set(streamDescriptor(spec.frameSizes?.[i] ?? 376), off + 8);
     out[off + 12] = (fc >>> 24) & 0xff;
     out[off + 13] = (fc >>> 16) & 0xff;
     out[off + 14] = (fc >>> 8) & 0xff;

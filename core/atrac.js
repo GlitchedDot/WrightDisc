@@ -14,6 +14,23 @@
 //   slot / mgd, carried in every header.
 import { desCbcEncrypt, edeEncryptBlock } from "./des.js";
 
+// The ciphers are swappable so the app can install the Wasm DES
+// engine (desfast.js) — byte-identical output, differentially
+// verified against des.js. The default is the JS implementation
+// above; if the Wasm engine is never installed (or fails to
+// load), behavior is exactly as before.
+let cbcEncrypt = desCbcEncrypt;
+let edeBlock = edeEncryptBlock;
+export function setDesImpl(impl) {
+  if (impl && typeof impl.desCbcEncrypt === "function" &&
+      typeof impl.edeEncryptBlock === "function") {
+    cbcEncrypt = impl.desCbcEncrypt;
+    edeBlock = impl.edeEncryptBlock;
+    return true;
+  }
+  return false;
+}
+
 export const D2 = Uint8Array.from(
   "3d14fb8d372a3b5b17010dbb4fd1b3fecf4a0570".match(/../g).map((h) => parseInt(h, 16))
 );
@@ -47,7 +64,7 @@ function be64(n) {
 export function blockSeed(discId, bindIndex) {
   const fold = xor8(discId.subarray(0, 8), discId.subarray(8, 16));
   const p = xor8(xor8(fold, be64(bindIndex + 1)), D2.subarray(0, 8));
-  return edeEncryptBlock(V, p);
+  return edeBlock(V, p);
 }
 
 export function icv(discId, sizes) {
@@ -59,6 +76,31 @@ export function icv(discId, sizes) {
   return be64(x);
 }
 
-export function encryptPayload(frames, iv) {
-  return desCbcEncrypt(D2.subarray(0, 8), iv, frames);
+// Payload encryption, optionally reporting progress in BYTES —
+// the authoring work unit. With a callback, the payload is
+// encrypted in 256 KiB chunks with the CBC chain carried across
+// chunk boundaries (each chunk's IV is the previous chunk's last
+// ciphertext block), which is byte-for-byte the single-shot CBC
+// result — verified against the unchunked path and the authoring
+// baseline ISO hash. Without a callback this is exactly the
+// historical single call.
+const CBC_CHUNK = 262144; // 256 KiB, a multiple of the 8-byte block
+
+export function encryptPayload(frames, iv, onProgress) {
+  const key = D2.subarray(0, 8);
+  if (!onProgress || frames.length <= CBC_CHUNK) {
+    const out = cbcEncrypt(key, iv, frames);
+    if (onProgress) onProgress(frames.length, frames.length);
+    return out;
+  }
+  const out = new Uint8Array(frames.length);
+  let chain = iv;
+  for (let off = 0; off < frames.length; off += CBC_CHUNK) {
+    const chunk = frames.subarray(off, Math.min(frames.length, off + CBC_CHUNK));
+    const enc = cbcEncrypt(key, chain, chunk);
+    out.set(enc, off);
+    chain = enc.subarray(enc.length - 8);
+    onProgress(off + chunk.length, frames.length);
+  }
+  return out;
 }

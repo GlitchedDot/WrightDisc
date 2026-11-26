@@ -3,12 +3,16 @@
 // groups -> encode each track with the atracdenc Wasm module ->
 // author the ISO with the proven core -> download.
 import { buildDisc } from "./core/author.js";
+import { buildDiscParallel } from "./core/author-parallel.js";
+import { initDesFast, desFastImpl } from "./core/desfast.js";
+import { setDesImpl } from "./core/atrac.js";
 import { parseAtracDisc } from "./core/isoread.js";
 import { cleanMp3 } from "./core/tagclean.js";
 import { makeZip } from "./core/zip.js";
 import { writeNdb } from "./core/ndb.js";
 import { isoSectorCount } from "./core/iso.js";
 import { BLANKS, SESSION_OVERHEAD_SECTORS } from "./core/capacity.js";
+import { plan as planFill, frameSizeOf, LADDER } from "./core/planner.js";
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
@@ -33,6 +37,7 @@ const discCanvas = $("discCanvas");
 const dctx = discCanvas ? discCanvas.getContext("2d") : null;
 const DISC_PX = 720;
 let discLabel = "ATRAC CD";
+let discFormat = "ATRAC3+"; // the disc's sub-line (bitrate removed at Lola's word, 2026-11-25 — a disc no longer wears one rate)
 let burnFrac = 0;
 let laserAngleDeg = 90;
 let laserOn = false, laserLevel = 1;
@@ -226,7 +231,7 @@ function drawDisc() {
     for (const ln of shown) { dctx.fillText(ln, 0, ty); ty += lh; }
     dctx.font = `${subFs}px system-ui, sans-serif`;
     dctx.fillStyle = "#aab3d6";
-    dctx.fillText("ATRAC3+ · 64 kbps", 0, ty + subFs * 0.4);
+    dctx.fillText(discFormat, 0, ty + subFs * 0.4);
   }
   dctx.restore();
   if (discShadowEl)
@@ -480,7 +485,7 @@ async function stageLoad() {
   writingStarted = false;
   stageEl.classList.remove("done", "driveout", "casein", "casecenter",
     "caseclosed", "incased", "lidclosed", "seated", "burning", "idle");
-  discLabel = "ATRAC CD";
+  discLabel = restingDiscLabel();
   if (stageStatus) stageStatus.textContent = "Loading disc…";
   setBurn(0);
   kickDraws(3600);
@@ -581,34 +586,438 @@ function tagsFor(bytes, fileName) {
 
 // ---------------- state ----------------
 let nextId = 1;
-const state = { groups: [{ name: "Group 1", tracks: [] }], imported: null };
+const state = { groups: [], imported: null };
+// True while a build runs (set in the build handler, cleared in
+// its finally): settings changes must not fight the stage
+// choreography's per-track disc label mid-build.
+let building = false;
 
 function allTracks() {
   return state.groups.flatMap((g) => g.tracks);
 }
 
+// ---------------- encoder settings & the fill planner ----------------
+// Settings live in the Settings window and persist in
+// localStorage. Modes (core/planner.js, the verified prototype
+// planner): "default" = one bitrate for all tracks (planner
+// "fixed"), "uniform" = highest single rung that fits, "mixed" =
+// tracks climb round-robin between the min and max rungs, with
+// per-track controls (track.bitrate: auto / target / floor /
+// ceiling / pin — a pin is absolute, over the disc range too).
+// ---------------- extras: pure helpers ----------------
+// Aero glass tint: a chosen color re-anchors each glass
+// gradient stop's lightness to the lightness of the stop it
+// replaces (0.79 / 0.66 for the plain glass, 0.85 / 0.68 for
+// the backdrop-filter variant — measured off the historical
+// stops), keeping the choice's own hue and saturation. Stops
+// are "r,g,b" triplets for the --glass-* CSS variables; the
+// variables' :root defaults are the historical values, so no
+// tint (aeroColor null) renders exactly the original glass.
+// Extras round 2: the color intensity (0–100, default 100)
+// blends each tinted stop toward its neutral form — the
+// greyscale stop at the same lightness anchor — so 100% is
+// exactly the derivation above, 0% is the neutral "Clear"
+// glass (Win7's Frost), and Clear itself is that neutral
+// form at every intensity.
+// Extras round 3: Default (aeroColor null) blends too — its
+// "full color" stops are the historical :root literals
+// themselves (AERO_DEFAULT_STOPS), so the slider fades the
+// original glass toward Clear like any other choice. At
+// 100% Default still derives null stops — no inline
+// properties, the :root literals rule — so the untouched
+// default renders exactly as it always has.
+function hexToHsl(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16 & 255) / 255, g = (n >> 8 & 255) / 255, b = (n & 255) / 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  const l = (mx + mn) / 2;
+  let h = 0;
+  if (d) {
+    if (mx === r) h = ((g - b) / d) % 6;
+    else if (mx === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+  }
+  const s = d ? d / (1 - Math.abs(2 * l - 1) || 1) : 0;
+  return { h, s, l };
+}
+function hslTriplet(h, s, l) {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let rgb;
+  if (h < 60) rgb = [c, x, 0]; else if (h < 120) rgb = [x, c, 0];
+  else if (h < 180) rgb = [0, c, x]; else if (h < 240) rgb = [0, x, c];
+  else if (h < 300) rgb = [x, 0, c]; else rgb = [c, 0, x];
+  return rgb.map((v) => Math.round((v + m) * 255)).join(",");
+}
+// The neutral (Clear / Frost) stops: greyscale — equal RGB
+// channels — at the same four lightness anchors the tinted
+// derivation uses.
+function aeroNeutralStops() {
+  return {
+    hi: hslTriplet(0, 0, 0.79), lo: hslTriplet(0, 0, 0.66),
+    hiB: hslTriplet(0, 0, 0.85), loB: hslTriplet(0, 0, 0.68),
+  };
+}
+// Per-channel blend of two "r,g,b" triplets: t = 0 gives a,
+// t = 1 gives b, exactly (small-integer arithmetic).
+function blendTriplet(a, b, t) {
+  const A = a.split(",").map(Number), B = b.split(",").map(Number);
+  return A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(",");
+}
+function blendAeroStops(from, to, t) {
+  return {
+    hi: blendTriplet(from.hi, to.hi, t), lo: blendTriplet(from.lo, to.lo, t),
+    hiB: blendTriplet(from.hiB, to.hiB, t), loB: blendTriplet(from.loB, to.loB, t),
+  };
+}
+// The Default glass's own stops — the historical :root
+// literals in index.html (--glass-hi / --glass-lo /
+// --glass-hi-b / --glass-lo-b). For the Default choice these
+// are the "full color" stops the intensity blend fades from.
+const AERO_DEFAULT_STOPS = {
+  hi: "160,205,245", lo: "110,165,225",
+  hiB: "180,220,255", loB: "110,170,235",
+};
+// The glass stops for a glass choice at an intensity — the
+// one derivation every path (load, setAeroColor,
+// setAeroIntensity) goes through. hex is "#rrggbb", "clear",
+// or null (the Default choice); intensity is 0–100 (default
+// 100 — the Extras round's full-strength derivation). Each
+// choice blends between the neutral (Clear) stops and its
+// own full-color stops: a color's full stops are the Extras
+// derivation, Default's are AERO_DEFAULT_STOPS. At 100%
+// Default returns null — no inline properties, the :root
+// literals rule, exactly as it has always rendered. Returns
+// null for anything that isn't a valid choice.
+function aeroStopsFor(hex, intensity) {
+  if (hex === "clear") return aeroNeutralStops();
+  let full;
+  if (hex === null) full = AERO_DEFAULT_STOPS;
+  else if (typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex)) {
+    const { h, s } = hexToHsl(hex);
+    full = {
+      hi: hslTriplet(h, s, 0.79), lo: hslTriplet(h, s, 0.66),
+      hiB: hslTriplet(h, s, 0.85), loB: hslTriplet(h, s, 0.68),
+    };
+  } else return null;
+  let t = (typeof intensity === "number" && isFinite(intensity)) ? intensity / 100 : 1;
+  t = Math.max(0, Math.min(1, t));
+  if (t >= 1) return hex === null ? null : full;
+  return blendAeroStops(aeroNeutralStops(), full, t);
+}
+// Worker counts (Settings → Performance). Lola's definition:
+// Auto = All − 1 — every core but one — and a manual count is
+// capped at All − 1 too. With no readable core count, Auto
+// is 4 and 4 is also the manual cap.
+function workerCap(hc) {
+  return (typeof hc === "number" && isFinite(hc) && hc > 0)
+    ? Math.max(1, Math.floor(hc) - 1) : 4;
+}
+function resolveWorkerCount(setting, hc) {
+  const cap = workerCap(hc);
+  if (setting === "auto" || setting == null) return cap;
+  const n = Math.floor(Number(setting));
+  if (!isFinite(n)) return cap;
+  return Math.max(1, Math.min(n, cap));
+}
+// The blank model is sectors throughout (capacity.js); the
+// Custom blank is entered in MB, using the app's own MB
+// convention (sectors × 2048 / 1e6, as the capacity meter
+// displays).
+function sectorsForMB(mb) {
+  return Math.round(mb * 1e6 / 2048);
+}
+
+const LADDER_KBPS = LADDER.map(([kbps]) => kbps);
+const SETTINGS_KEY = "wrightdisc-settings-v1";
+const settings = {
+  mode: "default",
+  defaultKbps: 64,
+  minKbps: 64,
+  maxKbps: 352,
+  patternOn: false,
+  pattern: "",
+  // The extras (2026-11-24). Every default is today's behavior:
+  // no glass tint, Auto workers, the 80 min blank, "Group N"
+  // names, no disc name.
+  aeroColor: null,      // "#rrggbb", "clear", or null for the default glass
+  aeroIntensity: 100,   // glass color intensity, 0–100 (100 = full color)
+  aeroStops: null,      // derived --glass-* stops for aeroColor + aeroIntensity
+  encodeWorkers: "auto",
+  authorWorkers: "auto",
+  blankChoice: "360000", // a BLANKS sector count, as a string, or "custom"
+  blankCustomMB: null,   // Custom blank size, in MB
+  groupBase: "Group",
+  discName: "",
+};
+try {
+  const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY));
+  if (saved && typeof saved === "object") {
+    if (["default", "uniform", "mixed"].includes(saved.mode)) settings.mode = saved.mode;
+    for (const k of ["defaultKbps", "minKbps", "maxKbps"])
+      if (LADDER_KBPS.includes(saved[k])) settings[k] = saved[k];
+    settings.patternOn = !!saved.patternOn;
+    if (typeof saved.pattern === "string") settings.pattern = saved.pattern;
+    if (saved.aeroColor === "clear") settings.aeroColor = "clear";
+    else if (typeof saved.aeroColor === "string" && /^#[0-9a-f]{6}$/i.test(saved.aeroColor))
+      settings.aeroColor = saved.aeroColor.toLowerCase();
+    if (typeof saved.aeroIntensity === "number" && isFinite(saved.aeroIntensity))
+      settings.aeroIntensity = Math.max(0, Math.min(100, Math.round(saved.aeroIntensity)));
+    settings.aeroStops = aeroStopsFor(settings.aeroColor, settings.aeroIntensity);
+    for (const k of ["encodeWorkers", "authorWorkers"]) {
+      if (saved[k] === "auto") settings[k] = "auto";
+      else if (Number.isInteger(saved[k]) && saved[k] >= 1 && saved[k] <= 64)
+        settings[k] = saved[k];
+    }
+    if (typeof saved.blankChoice === "string" &&
+        (saved.blankChoice === "custom" || [...BLANKS.keys()].includes(Number(saved.blankChoice))))
+      settings.blankChoice = saved.blankChoice;
+    if (typeof saved.blankCustomMB === "number" && isFinite(saved.blankCustomMB) && saved.blankCustomMB > 0)
+      settings.blankCustomMB = saved.blankCustomMB;
+    if (typeof saved.groupBase === "string") settings.groupBase = saved.groupBase.slice(0, 60);
+    if (typeof saved.discName === "string") settings.discName = saved.discName.slice(0, 60);
+  }
+} catch { /* storage unavailable: defaults stand */ }
+function saveSettings() {
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* ignore */ }
+}
+
+// Naming helpers: the group-name base and the disc name.
+function groupBase() { return settings.groupBase.trim() || "Group"; }
+function groupNameFor(n) { return `${groupBase()} ${n}`; }
+function discNameDefault() { return settings.discName.trim(); }
+function restingDiscLabel() { return discNameDefault() || "ATRAC CD"; }
+// The one blank-sectors read every consumer (planner, meter,
+// refusal, build) shares: a preset's value IS its sector count;
+// the Custom… option resolves through the MB size setting, and
+// an empty/invalid size falls back to the 80 min blank rather
+// than breaking anything.
+function blankSectors() {
+  if ($("blank").value === "custom") {
+    const mb = Number(settings.blankCustomMB);
+    return (isFinite(mb) && mb > 0) ? Math.max(1, sectorsForMB(mb)) : 360000;
+  }
+  return Number($("blank").value) || 360000;
+}
+
+let lastPlan = null;
+function computePlan() {
+  const tracks = allTracks();
+  const samplesList = tracks.map((t) => t.samples || 0);
+  const titles = tracks.map((t, i) => t.title || `Track ${i + 1}`);
+  const perTrack = tracks.map((t) => t.bitrate ?? { mode: "auto" });
+  const blank = blankSectors();
+  const opts = settings.mode === "default"
+    ? { mode: "fixed", fixedKbps: settings.defaultKbps, perTrack }
+    : settings.mode === "uniform"
+      ? { mode: "uniform", perTrack }
+      : { mode: "mixed", minKbps: settings.minKbps, maxKbps: settings.maxKbps, perTrack };
+  lastPlan = planFill(samplesList, blank, opts, titles);
+  tracks.forEach((t, i) => { t._planKbps = lastPlan.assignments[i]; });
+  return lastPlan;
+}
+
+function updatePlanLabels() {
+  if (!lastPlan) return;
+  const byId = new Map(allTracks().map((t, i) => [t.id, lastPlan.assignments[i]]));
+  // A disabled rung select (Auto) displays the bitrate the plan
+  // will actually use, and tracks the plan as it changes. Enabled
+  // selects (Exactly / Target / At least / At most) keep the
+  // user's own value — it is their parameter, not a readout.
+  document.querySelectorAll("#groups .brrung, #groupsMain .brrung").forEach((el) => {
+    if (!el.disabled) return;
+    const kbps = byId.get(Number(el.dataset.tid));
+    if (kbps) el.value = String(kbps);
+  });
+}
+
+function modeSummary() {
+  if (settings.mode === "uniform") return "Fill (highest bitrate that fits)";
+  if (settings.mode === "mixed") return `Mixed fill ${settings.minKbps}–${settings.maxKbps} kbps`;
+  return `${settings.defaultKbps} kbps`;
+}
+
+function applySettingsToChrome() {
+  // At rest the disc wears the disc-name default; mid-build the
+  // stage owns the label (it shows the track being written).
+  if (!building) discLabel = restingDiscLabel();
+  discFormat = "ATRAC3+";
+  if (enc) $("buildNote").innerHTML =
+    `<small>Encoder ready: ATRAC3+ · ${modeSummary()}.</small>`;
+  drawDisc();
+}
+
+// The output filename: the historical default unless the pattern
+// setting is On. Tokens: {title} = the first non-empty group's
+// name, falling back to the disc-name setting (Naming), then to
+// "disc"; {date} = build date (YYYY-MM-DD). ".iso" is appended
+// when the pattern doesn't end with it.
+function outputFilename() {
+  if (!settings.patternOn || !settings.pattern.trim()) return "atrac-disc.iso";
+  const firstGroup = state.groups.find((g) => g.tracks.length > 0);
+  const title = ((firstGroup && firstGroup.name) || discNameDefault() || "disc")
+    .replace(/[\\/:*?"<>|]+/g, "_").trim() || "disc";
+  const d = new Date();
+  const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  let name = settings.pattern.replaceAll("{title}", title).replaceAll("{date}", date).trim();
+  if (!name) return "atrac-disc.iso";
+  if (!/\.iso$/i.test(name)) name += ".iso";
+  return name;
+}
+
+// ---------------- build progress (work units, never time) ----------------
+// Encoding progress is frames encoded / total frames; authoring
+// progress is payload bytes encrypted / total payload bytes. A
+// track's ROW fills with Windows 7 green while it encodes, then
+// Windows 7 blue while it authors; the thin line above the
+// playlist window's bottom edge totals the current phase.
+const ENC_GREEN = "rgba(110,182,64,0.50)";
+const AUTH_BLUE = "rgba(64,132,214,0.50)";
+const rowProgress = new Map(); // trackId -> {frac, color}
+// A track has one row per library view (the main page's pane and
+// the Playlist window's) — progress paints in both.
+function rowElsFor(id) {
+  return document.querySelectorAll(`tr[data-tid="${id}"]`);
+}
+function paintRow(tr, frac, color) {
+  const rowRect = tr.getBoundingClientRect();
+  if (!rowRect.width) return; // window hidden: state is kept, repainted on open
+  for (const td of tr.children) {
+    const r = td.getBoundingClientRect();
+    if (!r.width) { td.style.background = ""; continue; }
+    const a = (r.left - rowRect.left) / rowRect.width;
+    const b = (r.right - rowRect.left) / rowRect.width;
+    const local = Math.max(0, Math.min(1, (frac - a) / Math.max(b - a, 1e-6)));
+    td.style.background = local > 0
+      ? `linear-gradient(90deg, ${color} ${(local * 100).toFixed(1)}%, rgba(0,0,0,0) ${(local * 100).toFixed(1)}%)`
+      : "";
+  }
+}
+function setRowProgress(track, frac, color) {
+  rowProgress.set(track.id, { frac, color });
+  rowElsFor(track.id).forEach((tr) => paintRow(tr, frac, color));
+}
+function clearRowProgress(track, done) {
+  rowProgress.delete(track.id);
+  rowElsFor(track.id).forEach((tr) => {
+    for (const td of tr.children) td.style.background = "";
+    if (done) tr.classList.add("done");
+  });
+}
+function repaintAllRows() {
+  for (const [id, st] of rowProgress) {
+    rowElsFor(id).forEach((tr) => paintRow(tr, st.frac, st.color));
+  }
+}
+
+const phaseProgress = { totals: new Map(), done: new Map(), active: false };
+function progressPhaseBegin(kind, totalsById) {
+  phaseProgress.totals = new Map(totalsById);
+  phaseProgress.done = new Map([...phaseProgress.totals.keys()].map((k) => [k, 0]));
+  phaseProgress.active = true;
+  const bar = $("overallProgress");
+  if (bar) bar.dataset.phase = kind;
+  drawOverall();
+}
+function progressPhaseTrack(id, doneUnits) {
+  if (!phaseProgress.active) return;
+  phaseProgress.done.set(id, doneUnits);
+  drawOverall();
+}
+function drawOverall() {
+  const fill = $("overallFill");
+  if (!fill) return;
+  let tot = 0, done = 0;
+  for (const [id, t] of phaseProgress.totals) {
+    tot += t;
+    done += Math.min(phaseProgress.done.get(id) || 0, t);
+  }
+  fill.style.width = tot ? (100 * done / tot).toFixed(2) + "%" : "0%";
+}
+function progressPhaseEnd() {
+  phaseProgress.active = false;
+  const fill = $("overallFill");
+  if (fill) fill.style.width = "0%";
+}
+
 // ---------------- encoder ----------------
+const FRAME_SIZE = 376; // default rung: 64 kbps ATRAC3+ frame
 let enc = null;
+let desInitTried = false;
+
+// Create an encoder context at a bitrate rung's frame size. The
+// parameterized module (atrac3p_create2) is used when present;
+// the historical create() covers the default rung on older
+// modules. A non-default size on an old module is a hard error —
+// never a silent 64 kbps encode.
+function createEncodeContext(frameSize) {
+  const fs = frameSize ?? FRAME_SIZE;
+  if (enc._atrac3p_create2) {
+    const ctx = enc._atrac3p_create2(2, fs);
+    if (!ctx) throw new Error("encoder create failed (frame size " + fs + ")");
+    return ctx;
+  }
+  if (fs !== FRAME_SIZE)
+    throw new Error("encoder module cannot do frame size " + fs);
+  const ctx = enc._atrac3p_create(2);
+  if (!ctx) throw new Error("encoder create failed");
+  return ctx;
+}
 window.Atrac3p({ locateFile: (p) => "encoder/" + p }).then((mod) => {
   enc = mod;
   $("buildNote").innerHTML = "<small>Encoder ready: 64 kbps ATRAC3+.</small>";
   refresh();
+  applySettingsToChrome();
 }).catch((e) => {
   $("buildNote").innerHTML = `<small class="err">Encoder failed to load: ${e.message}</small>`;
 });
 
-function encodeTrack(pcm, perChannel) {
-  const ctx = enc._atrac3p_create(2);
-  if (!ctx) throw new Error("encoder create failed");
+// Encode one track on the main thread. The PCM is fed in
+// frame-aligned blocks and the encode is driven one 2048-sample
+// step at a time (atrac3p_process), reporting frames encoded /
+// total frames through onProgress — the stepped driver runs the
+// exact engine-call sequence the whole-file flush runs, so the
+// output is byte-identical (verified at every rung; see
+// web-app-ui-results.md). On a module without the stepped API
+// the historical whole-file call runs, with progress reported
+// once at completion. Yields periodically so the page can
+// repaint the progress it is reporting.
+async function encodeTrack(pcm, perChannel, frameSize, onProgress) {
+  const ctx = createEncodeContext(frameSize);
   const buf = enc._malloc(pcm.length * 2);
-  enc.HEAP16.set(pcm, buf / 2);
-  const rc = enc._atrac3p_encode(ctx, buf, perChannel);
-  if (rc !== 0) { enc._atrac3p_destroy(ctx); enc._free(buf); throw new Error("encode failed"); }
-  const outLen = enc._atrac3p_flush(ctx);
-  const frames = new Uint8Array(enc.HEAPU8.buffer, enc._atrac3p_output(ctx), outLen).slice();
-  enc._atrac3p_destroy(ctx);
-  enc._free(buf);
-  return frames;
+  try {
+    enc.HEAP16.set(pcm, buf / 2);
+    const FEED_BLOCK = 16384; // samples per channel per feed call
+    for (let fed = 0; fed < perChannel; fed += FEED_BLOCK) {
+      const n = Math.min(FEED_BLOCK, perChannel - fed);
+      if (enc._atrac3p_encode(ctx, buf + fed * 4, n) !== 0)
+        throw new Error("encode failed");
+    }
+    const framesTotal = Math.floor(perChannel / 2048) + 1;
+    if (typeof enc._atrac3p_process === "function") {
+      let steps = 0;
+      for (;;) {
+        const rc = enc._atrac3p_process(ctx);
+        if (rc < 0) throw new Error("encode failed");
+        if (onProgress) onProgress(enc._atrac3p_frames_ready(ctx), framesTotal);
+        if (rc === 0) break;
+        if (++steps % 48 === 0) await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    const outLen = enc._atrac3p_flush(ctx);
+    if (outLen < 0) throw new Error("encode failed");
+    const frames = new Uint8Array(enc.HEAPU8.buffer, enc._atrac3p_output(ctx), outLen).slice();
+    if (onProgress) {
+      const actual = frames.length / (frameSize ?? FRAME_SIZE);
+      onProgress(actual, actual);
+    }
+    return frames;
+  } finally {
+    enc._atrac3p_destroy(ctx);
+    enc._free(buf);
+  }
 }
 
 // ---------------- parallel encoding ----------------
@@ -622,12 +1031,14 @@ function encodeTrack(pcm, perChannel) {
 // index, so the disc that gets authored is the same no matter
 // how the work interleaves. If Workers or Wasm-in-a-worker fail
 // for any reason, everything falls back to the serial path.
-const MAX_WORKERS = 8;
 const MAX_DECODE_AHEAD = 2;   // extra runners beyond the workers
 const MAX_DECODE_AT_ONCE = 3; // float PCM is the memory spike; cap it
+// Pool size comes from Settings → Performance (Auto = all
+// cores − 1; see resolveWorkerCount). The old fixed MAX_WORKERS
+// ceiling is gone — Lola's Auto definition replaces it; the
+// decode caps above stay as they were.
 function poolSize() {
-  const hc = navigator.hardwareConcurrency || 4;
-  return Math.max(1, Math.min(hc - 1, MAX_WORKERS));
+  return resolveWorkerCount(settings.encodeWorkers, navigator.hardwareConcurrency);
 }
 function makePool(n) {
   const pool = {
@@ -649,6 +1060,13 @@ function makePool(n) {
       if (d && d.type === "initError") {
         pool.dead = true;
         pool._readyReject(new Error(d.error || "encoder worker failed to start"));
+        return;
+      }
+      if (d && d.type === "progress") {
+        const p = pool.pending.get(d.id);
+        if (p && p.onProgress) {
+          try { p.onProgress(d.framesDone, d.framesTotal); } catch { /* display only */ }
+        }
         return;
       }
       const p = pool.pending.get(d.id);
@@ -680,16 +1098,16 @@ function pumpPool(pool) {
     pool.pending.set(id, job);
     // The PCM buffer is COPIED to the worker, not transferred, so
     // the main thread still holds it if the job has to fall back.
-    w.postMessage({ id, pcm: job.pcmBuf, perChannel: job.perChannel });
+    w.postMessage({ id, pcm: job.pcmBuf, perChannel: job.perChannel, frameSize: job.frameSize });
   }
 }
-function poolEncode(pool, pcmBuf, perChannel) {
+function poolEncode(pool, pcmBuf, perChannel, frameSize, onProgress) {
   return new Promise((resolve, reject) => {
-    pool.queue.push({ pcmBuf, perChannel, resolve, reject });
+    pool.queue.push({ pcmBuf, perChannel, frameSize, resolve, reject, onProgress });
     pumpPool(pool);
   });
 }
-async function encodeAll(jobs, discTracks, onDone) {
+async function encodeAll(jobs, discTracks, onDone, onProgress) {
   let pool = null;
   if (jobs.length > 1 && typeof Worker !== "undefined") {
     try {
@@ -733,11 +1151,15 @@ async function encodeAll(jobs, discTracks, onDone) {
     } finally {
       releaseDecode();
     }
+    const frameSize = track.frameSize ?? FRAME_SIZE;
+    const report = onProgress
+      ? (framesDone, framesTotal) => onProgress(track, framesDone, framesTotal)
+      : undefined;
     if (pool && !pool.dead) {
-      try { return await poolEncode(pool, pcm.buffer, track.samples); }
+      try { return await poolEncode(pool, pcm.buffer, track.samples, frameSize, report); }
       catch (e) { /* fall through: encode this one on the main thread */ }
     }
-    return encodeTrack(pcm, track.samples);
+    return encodeTrack(pcm, track.samples, frameSize, report);
   };
   const limit = pool ? pool.workers.length + MAX_DECODE_AHEAD : 1;
   let idx = 0;
@@ -753,6 +1175,7 @@ async function encodeAll(jobs, discTracks, onDone) {
       const frames = await encodeOne(track);
       discTracks[i] = {
         frames, title: track.title, artist: track.artist, album: track.album,
+        frameSize: track.frameSize ?? FRAME_SIZE,
       };
       onDone(track, frames);
     }
@@ -788,7 +1211,16 @@ function fileDuration(file) {
 }
 
 async function addFile(file, group) {
-  group = group || state.groups[state.groups.length - 1];
+  if (!group) {
+    // Bare files land in the last group — or, in a fresh app with
+    // no groups yet, their arrival creates the first one (named
+    // from the Naming base). No group exists before music does.
+    group = state.groups[state.groups.length - 1];
+    if (!group) {
+      group = { name: groupNameFor(state.groups.length + 1), tracks: [] };
+      state.groups.push(group);
+    }
+  }
   const track = {
     id: nextId++, name: file.name, title: "", artist: "", album: "",
     file, samples: 0, error: null,
@@ -851,7 +1283,7 @@ function startColResize(e, fi, table) {
   const move = (ev) => {
     const nf = Math.max(8, Math.min(70, startFrac + (ev.clientX - startX) / tw * 100));
     colFrac[fi] = nf;
-    document.querySelectorAll("#groups table").forEach((t) => {
+    document.querySelectorAll("#groups table, #groupsMain table").forEach((t) => {
       const col = t.querySelectorAll("col")[fi + 1];
       if (col) col.style.width = nf + "%";
     });
@@ -870,8 +1302,44 @@ function fmtDur(samples) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+// The library renders into TWO live views of the same
+// state.groups model: the main page's pane (#groupsMain) and the
+// Playlist window's (#groups). One renderer, two targets — every
+// handler below closes over the shared state objects, so an edit,
+// drag, or plan change made in either view is rendered into both
+// by the render()/refresh() that follows it.
+//
+// Corrections round 2: the views must MIRROR, and round 1 left
+// three handlers that wrote state and called only refresh() —
+// which repaints plan labels and the meter in both views but
+// never rebuilds the controls, so the OTHER view's selects and
+// fields kept showing their pre-edit values (Lola's screenshot:
+// main pane "Auto", Playlist window "Exactly", same tracks).
+// The rule now: state first, then a full dual render — except
+// for the text fields, where a re-render on commit would
+// destroy the field mid-gesture (a click landing during the
+// blur would hit a rebuilt row and be swallowed). Those write
+// state on every keystroke and mirror the value into the twin
+// field directly, which is the same end state by construction.
+function twinEls(el) {
+  if (el.dataset.gname !== undefined)
+    return document.querySelectorAll(`input[data-gname="${el.dataset.gname}"]`);
+  if (el.dataset.tfield !== undefined)
+    return document.querySelectorAll(
+      `input[data-tfield="${el.dataset.tfield}"][data-tid="${el.dataset.tid}"]`);
+  return [el];
+}
+function mirrorField(el) {
+  twinEls(el).forEach((t) => { if (t !== el) t.value = el.value; });
+}
 function render() {
-  const wrap = $("groups");
+  renderInto($("groups"));
+  const main = $("groupsMain");
+  if (main) renderInto(main);
+  repaintAllRows();
+}
+
+function renderInto(wrap) {
   wrap.innerHTML = "";
   state.groups.forEach((group, gi) => {
     const div = document.createElement("div");
@@ -880,7 +1348,9 @@ function render() {
     const nameInput = document.createElement("input");
     nameInput.type = "text";
     nameInput.value = group.name;
-    nameInput.addEventListener("change", () => { group.name = nameInput.value; refresh(); });
+    nameInput.dataset.gname = gi;
+    nameInput.addEventListener("input", () => { group.name = nameInput.value; mirrorField(nameInput); });
+    nameInput.addEventListener("change", () => { group.name = nameInput.value; mirrorField(nameInput); refresh(); });
     if (group.imported) nameInput.disabled = true;
     h.append("Group: ", nameInput);
     if (state.groups.length > 1 && !group.imported) {
@@ -898,7 +1368,7 @@ function render() {
 
     const table = document.createElement("table");
     const colgroup = document.createElement("colgroup");
-    ["26px", colFrac[0] + "%", colFrac[1] + "%", colFrac[2] + "%", "54px", "auto"]
+    ["26px", colFrac[0] + "%", colFrac[1] + "%", colFrac[2] + "%", "54px", "178px", "auto"]
       .forEach((w) => {
         const c = document.createElement("col");
         c.style.width = w;
@@ -906,7 +1376,7 @@ function render() {
       });
     table.appendChild(colgroup);
     const head = document.createElement("tr");
-    head.innerHTML = "<th></th><th>Title</th><th>Artist</th><th>Album</th><th></th><th></th>";
+    head.innerHTML = "<th></th><th>Title</th><th>Artist</th><th>Album</th><th></th><th>Bitrate</th><th></th>";
     table.appendChild(head);
     head.querySelectorAll("th").forEach((th, ci) => {
       if (ci < 1 || ci > 3) return; // Title/Artist/Album only
@@ -918,6 +1388,7 @@ function render() {
     });
     group.tracks.forEach((track, ti) => {
       const tr = document.createElement("tr");
+      tr.dataset.tid = track.id;
       const grip = document.createElement("td");
       grip.className = "grip";
       grip.textContent = track.imported ? "" : "⠿";
@@ -928,8 +1399,11 @@ function render() {
         const input = document.createElement("input");
         input.type = "text";
         input.value = track[key];
+        input.dataset.tid = track.id;
+        input.dataset.tfield = key;
         if (track.imported) input.disabled = true;
-        input.addEventListener("change", () => { track[key] = input.value; refresh(); });
+        input.addEventListener("input", () => { track[key] = input.value; mirrorField(input); });
+        input.addEventListener("change", () => { track[key] = input.value; mirrorField(input); refresh(); });
         td.appendChild(input);
         tr.appendChild(td);
       }
@@ -937,6 +1411,68 @@ function render() {
       dur.className = "dur";
       dur.textContent = track.error ? "⚠ " + track.error : fmtDur(track.samples);
       tr.appendChild(dur);
+      // Per-track bitrate control (fill design): Auto rides the
+      // disc; Target / At least / At most refine a Mixed fill;
+      // Exactly pins the rung, over the disc range too. In the
+      // Default and Uniform modes only Auto and Exactly apply,
+      // so those are the options offered there (a stored Target /
+      // Floor / Ceiling is kept and returns in Mixed mode).
+      const br = document.createElement("td");
+      br.className = "brcell";
+      if (!track.imported) {
+        const cur = track.bitrate ?? { mode: "auto" };
+        const modeSel = document.createElement("select");
+        modeSel.className = "brmode";
+        const modeOptions = settings.mode === "mixed"
+          ? [["auto", "Auto"], ["target", "Target"], ["floor", "At least"],
+             ["ceiling", "At most"], ["pin", "Exactly"]]
+          : [["auto", "Auto"], ["pin", "Exactly"]];
+        for (const [v, label] of modeOptions) {
+          const o = document.createElement("option");
+          o.value = v; o.textContent = label;
+          modeSel.appendChild(o);
+        }
+        modeSel.value = modeOptions.some(([v]) => v === cur.mode) ? cur.mode : "auto";
+        modeSel.title = "Bitrate control for this track";
+        const rungSel = document.createElement("select");
+        rungSel.className = "brrung";
+        for (const kbps of LADDER_KBPS) {
+          const o = document.createElement("option");
+          o.value = kbps; o.textContent = kbps + "k";
+          rungSel.appendChild(o);
+        }
+        rungSel.dataset.tid = track.id;
+        rungSel.disabled = modeSel.value === "auto";
+        // On Auto the greyed select is a readout: it shows the
+        // planned bitrate (updatePlanLabels keeps it current).
+        // Anything else shows the track's own stored rung.
+        if (rungSel.disabled && lastPlan) {
+          const idx = allTracks().indexOf(track);
+          rungSel.value = String((idx >= 0 && lastPlan.assignments[idx]) || cur.kbps || 192);
+        } else {
+          rungSel.value = String(cur.kbps ?? 192);
+        }
+        rungSel.title = "Bitrate rung";
+        const applyBr = () => {
+          track.bitrate = { mode: modeSel.value, kbps: Number(rungSel.value) };
+          // Full dual render: both views' mode/rung selects and
+          // rung disabled flags are rebuilt from state. (Round 1
+          // set the disabled flag only on the touched view's
+          // select and refreshed labels — the twin kept its old
+          // mode. That was the visible non-sync.)
+          render(); refresh();
+        };
+        modeSel.addEventListener("change", applyBr);
+        rungSel.addEventListener("change", applyBr);
+        const meta = document.createElement("div");
+        meta.className = "brmeta";
+        const doneMark = document.createElement("span");
+        doneMark.className = "donemark";
+        doneMark.textContent = "✓";
+        meta.append(doneMark);
+        br.append(modeSel, rungSel, meta);
+      }
+      tr.appendChild(br);
       const ctl = document.createElement("td");
       ctl.className = "trackbtns";
       const mkBtn = (label, title, fn) => {
@@ -950,21 +1486,8 @@ function render() {
         mkBtn("↑", "Move up", () => { if (ti > 0) { [group.tracks[ti - 1], group.tracks[ti]] = [group.tracks[ti], group.tracks[ti - 1]]; render(); refresh(); } }),
         mkBtn("↓", "Move down", () => { if (ti < group.tracks.length - 1) { [group.tracks[ti + 1], group.tracks[ti]] = [group.tracks[ti], group.tracks[ti + 1]]; render(); refresh(); } }),
       );
-      if (state.groups.length > 1) {
-        const sel = document.createElement("select");
-        state.groups.forEach((g2, g2i) => {
-          const o = document.createElement("option");
-          o.value = g2i; o.textContent = g2.name || `Group ${g2i + 1}`;
-          if (g2i === gi) o.selected = true;
-          sel.appendChild(o);
-        });
-        sel.addEventListener("change", () => {
-          group.tracks.splice(ti, 1);
-          state.groups[Number(sel.value)].tracks.push(track);
-          render(); refresh();
-        });
-        ctl.append(sel);
-      }
+      // Moving between groups is drag-and-drop now (below) —
+      // the old move-via-dropdown is gone, per the window spec.
       ctl.append(mkBtn("✕", "Remove track", () => { group.tracks.splice(ti, 1); render(); refresh(); }));
       if (track.imported) ctl.innerHTML = ""; // read-only row: no buttons
       tr.appendChild(ctl);
@@ -981,11 +1504,14 @@ function render() {
       tr.addEventListener("dragend", () => {
         tr.draggable = false;
         dragSrc = null;
-        wrap.querySelectorAll(".dragging, .drop-before, .drop-after")
-          .forEach((r) => r.classList.remove("dragging", "drop-before", "drop-after"));
+        document.querySelectorAll(".dragging, .drop-before, .drop-after, .drop-end")
+          .forEach((r) => r.classList.remove("dragging", "drop-before", "drop-after", "drop-end"));
       });
+      // Drag to rearrange within the group OR move to another
+      // group: dropping on a row inserts before/after it in that
+      // row's group, whichever group that is.
       tr.addEventListener("dragover", (e) => {
-        if (!dragSrc || dragSrc.gi !== gi || dragSrc.ti === ti) return;
+        if (!dragSrc || (dragSrc.gi === gi && dragSrc.ti === ti)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
         const r = tr.getBoundingClientRect();
@@ -996,14 +1522,15 @@ function render() {
       tr.addEventListener("dragleave", () =>
         tr.classList.remove("drop-before", "drop-after"));
       tr.addEventListener("drop", (e) => {
-        if (!dragSrc || dragSrc.gi !== gi) return;
+        if (!dragSrc) return;
         e.preventDefault();
+        e.stopPropagation();
         const r = tr.getBoundingClientRect();
         const after = (e.clientY - r.top) > r.height / 2;
-        const from = dragSrc.ti;
+        const srcGroup = state.groups[dragSrc.gi];
+        const [moved] = srcGroup.tracks.splice(dragSrc.ti, 1);
         let to = ti + (after ? 1 : 0);
-        const [moved] = group.tracks.splice(from, 1);
-        if (from < to) to--;
+        if (srcGroup === group && dragSrc.ti < to) to--;
         group.tracks.splice(to, 0, moved);
         dragSrc = null;
         render(); refresh();
@@ -1011,6 +1538,29 @@ function render() {
       table.appendChild(tr);
     });
     div.appendChild(table);
+    // Dropping on a group away from its rows (its header, its
+    // empty table, the space below the last track) appends the
+    // track to that group — how a track lands in an empty group.
+    div.addEventListener("dragover", (e) => {
+      if (!dragSrc || group.imported) return;
+      if (e.target.closest("tr")) { div.classList.remove("drop-end"); return; }
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      div.classList.add("drop-end");
+    });
+    div.addEventListener("dragleave", (e) => {
+      if (!div.contains(e.relatedTarget)) div.classList.remove("drop-end");
+    });
+    div.addEventListener("drop", (e) => {
+      if (!dragSrc || e.target.closest("tr")) return;
+      e.preventDefault();
+      const srcGroup = state.groups[dragSrc.gi];
+      const [moved] = srcGroup.tracks.splice(dragSrc.ti, 1);
+      group.tracks.push(moved);
+      dragSrc = null;
+      div.classList.remove("drop-end");
+      render(); refresh();
+    });
     wrap.appendChild(div);
   });
 }
@@ -1019,10 +1569,11 @@ function render() {
 function estimatedSizes() {
   const sizes = new Map();
   const tracks = allTracks();
+  const p = lastPlan ?? computePlan();
   tracks.forEach((t, i) => {
     const frames = t.samples ? Math.floor(t.samples / 2048) + 1 : 0;
     sizes.set(`/HIFI/TRK${(i + 1).toString(16).toUpperCase().padStart(5, "0")}.ATP`,
-      frames * 376 + 1120);
+      frames * frameSizeOf(p.assignments[i] ?? 64) + 1120);
   });
   sizes.set("/TRACK.NDB", writeNdb(tracks.map((t) => t.title)).length);
   sizes.set("/ALBUM.NDB", writeNdb(tracks.map((t) => t.album)).length);
@@ -1136,15 +1687,17 @@ $("isoPicker").addEventListener("change", async (e) => {
 });
 $("clearImport").addEventListener("click", () => {
   state.imported = null;
-  state.groups = [{ name: "Group 1", tracks: [] }];
+  state.groups = [];
   render();
   refresh();
   log("Imported disc cleared.");
 });
 
 function refresh() {
+  computePlan();
+  updatePlanLabels();
   const tracks = allTracks();
-  const blank = Number($("blank").value || 360000);
+  const blank = blankSectors();
   let sectors = 0;
   try { sectors = isoSectorCount(estimatedSizes()); } catch { sectors = 0; }
   const used = sectors + SESSION_OVERHEAD_SECTORS;
@@ -1178,10 +1731,11 @@ function refresh() {
         `${tracks.length} Track${tracks.length === 1 ? "" : "s"} / ${hh}:${mm}:${ss}`;
     }
   }
-  const libInfo = $("libInfo");
-  if (libInfo) {
-    const g = state.groups.filter((x) => x.tracks.length > 0).length;
-    libInfo.textContent = tracks.length ? `${g} group${g === 1 ? "" : "s"}` : "";
+  const gCount = state.groups.filter((x) => x.tracks.length > 0).length;
+  const libText = tracks.length ? `${gCount} group${gCount === 1 ? "" : "s"}` : "";
+  for (const id of ["libInfo", "libInfoMain"]) {
+    const el = $(id);
+    if (el) el.textContent = libText;
   }
   const ci = $("clearImport");
   if (ci) ci.hidden = !state.imported;
@@ -1193,6 +1747,312 @@ function refresh() {
       `${(state.imported.size / 1e6).toFixed(0)} MB (the ISO itself)`;
   }
 }
+
+// ---------------- build checkpoints (interrupted-build resume) ----------------
+// A build's expensive half is the encoding: minutes of Wasm work
+// whose only product is the per-track frames, held in page memory.
+// If the tab dies at the encode→author transition — the memory
+// peak, all frames held plus the ISO assembly — the whole run
+// used to be lost (it happened to Lola on 2026-11-25, 27 tracks
+// in). So a build now checkpoints itself into IndexedDB as it
+// goes: a meta record at build start (everything authoring needs
+// except the original files), then each track's frames the
+// moment that track finishes encoding. On the next load a
+// complete checkpoint is offered as a resume: only the authoring
+// half runs, from the stored frames, with a fresh discId/IVs as
+// any attempt gets. Checkpointing is strictly best-effort: any
+// IndexedDB failure (quota, private mode, blocked) logs one line
+// and the build carries on exactly as before — it can never
+// break a build, and the only cost is the structured clone
+// IndexedDB itself makes of each track's frames on write.
+const CKPT_DB_NAME = "wrightdisc-checkpoints";
+const CKPT_STORE = "builds";
+const CKPT_MAX_AGE_MS = 24 * 3600 * 1000;
+let ckptDb = null;
+let ckptDbDead = false;
+let ckptWarned = false;
+
+function ckptOpenDb() {
+  if (ckptDb) return Promise.resolve(ckptDb);
+  if (ckptDbDead || typeof indexedDB === "undefined")
+    return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let req;
+    try {
+      req = indexedDB.open(CKPT_DB_NAME, 1);
+    } catch (e) {
+      ckptDbDead = true;
+      resolve(null);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(CKPT_STORE))
+        req.result.createObjectStore(CKPT_STORE);
+    };
+    req.onsuccess = () => { ckptDb = req.result; resolve(ckptDb); };
+    req.onerror = () => { ckptDbDead = true; resolve(null); };
+  });
+}
+
+async function ckptRun(mode, fn) {
+  const db = await ckptOpenDb();
+  if (!db) throw new Error("IndexedDB unavailable");
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(CKPT_STORE, mode);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("checkpoint write failed"));
+    tx.onabort = () => reject(tx.error || new Error("checkpoint write aborted"));
+    fn(tx.objectStore(CKPT_STORE));
+  });
+}
+
+function ckptWarn(e) {
+  if (ckptWarned) return;
+  ckptWarned = true;
+  log(`Note: build checkpointing is unavailable (${(e && e.message) || e}) — ` +
+    `if this page is interrupted, the build can't be resumed.`);
+}
+
+// Build start: replace any older checkpoint with this build's
+// meta record. Fire-and-forget.
+function ckptBegin(meta) {
+  ckptRun("readwrite", (store) => {
+    store.clear();
+    store.put(meta, "meta");
+  }).catch(ckptWarn);
+}
+
+// One track's frames, the moment it finishes encoding. The same
+// buffer the build itself holds — no copy beyond the structured
+// clone IndexedDB inherently makes. Fire-and-forget.
+function ckptSaveTrack(index, frames) {
+  ckptRun("readwrite", (store) => {
+    store.put(frames, "track:" + index);
+  }).catch(ckptWarn);
+}
+
+async function ckptLoad() {
+  const db = await ckptOpenDb();
+  if (!db) return null;
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(CKPT_STORE, "readonly");
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const store = tx.objectStore(CKPT_STORE);
+    const keysReq = store.getAllKeys();
+    const valsReq = store.getAll();
+    tx.oncomplete = () => {
+      const byKey = new Map();
+      keysReq.result.forEach((k, i) => byKey.set(k, valsReq.result[i]));
+      const meta = byKey.get("meta");
+      if (!meta) { resolve(null); return; }
+      const frames = [];
+      for (let i = 0; i < (meta.totalTracks || 0); i++) {
+        const f = byKey.get("track:" + i);
+        frames.push(f instanceof Uint8Array ? f : null);
+      }
+      resolve({ meta, frames });
+    };
+    tx.onerror = () => reject(tx.error || new Error("checkpoint read failed"));
+    tx.onabort = () => reject(tx.error || new Error("checkpoint read aborted"));
+  });
+}
+
+// Never throws: clearing is housekeeping, not build logic.
+async function ckptClear() {
+  try {
+    await ckptRun("readwrite", (store) => { store.clear(); });
+  } catch (e) { /* best-effort */ }
+}
+
+// ---------------- authoring (shared by build and resume) ----------------
+// The authoring half of a build, from "Authoring the disc…"
+// through the download and the Done logging. Used by the Build
+// ISO handler (discTracks fresh from the encoder, jobs = the
+// library tracks they came from) and by checkpoint resume
+// (discTracks rebuilt from stored frames, jobs = null: there are
+// no library rows on a fresh page, so row progress is skipped
+// and the overall line is fed with positional ids instead).
+// Inputs are identical either way, so the ISO is the same disc
+// the uninterrupted build would have made — discId/IVs are
+// freshly random per attempt, as they always were.
+async function authorAndDownload(discTracks, groupRanges, capacitySectors, jobs, filename) {
+  if (stageStatus) stageStatus.textContent = "Finishing the disc…";
+  setBurn(0.99);
+  log("Authoring the disc…");
+  await new Promise((r) => setTimeout(r, 10));
+  const discId = crypto.getRandomValues(new Uint8Array(16));
+  const ivs = discTracks.map(() => crypto.getRandomValues(new Uint8Array(8)));
+  const discOpts = {
+    tracks: discTracks,
+    groups: groupRanges,
+    discId,
+    ivs,
+    capacitySectors,
+    timestamp: { ms: Date.now(), tzOffsetMinutes: -new Date().getTimezoneOffset() },
+  };
+  // Authoring progress: payload bytes encrypted per track,
+  // reported by the chunked encryption in both the worker pool
+  // and the serial fallback (byte-identical either way). A
+  // track whose authoring completes returns to a normal row
+  // with a done mark.
+  progressPhaseBegin("auth",
+    discTracks.map((dt, i) => [jobs ? jobs[i].id : -(i + 1), dt.frames.length]));
+  discOpts.onTrackProgress = (i, done, total) => {
+    const t = jobs ? jobs[i] : null;
+    if (t) {
+      setRowProgress(t, total ? done / total : 0, AUTH_BLUE);
+      progressPhaseTrack(t.id, done);
+      if (done >= total) clearRowProgress(t, true);
+    } else {
+      progressPhaseTrack(-(i + 1), done);
+      if (stageStatus)
+        stageStatus.textContent = `Authoring — track ${i + 1} of ${discTracks.length}…`;
+    }
+  };
+  // Author in parallel when possible: the per-track encryption
+  // runs in a worker pool (byte-identical output), and any
+  // worker failure falls back to the serial buildDisc.
+  let disc;
+  try {
+    const authorWorkers = Math.min(
+      resolveWorkerCount(settings.authorWorkers, navigator.hardwareConcurrency),
+      discTracks.length);
+    disc = await buildDiscParallel(discOpts, {
+      workers: authorWorkers,
+      onProgress: (i, done, total) => discOpts.onTrackProgress(i, done, total),
+    });
+  } catch (e) {
+    if (!e || !e.workerFailure) throw e;
+    log("Parallel authoring unavailable — authoring on the main thread instead.");
+    disc = buildDisc(discOpts);
+  }
+  const { iso, stats } = disc;
+  const blob = new Blob([iso], { type: "application/octet-stream" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  log(`Done: ${stats.trackCount} tracks, ${(stats.isoBytes / 1e6).toFixed(1)} MB ISO downloaded.`);
+  log("Burn the ISO as a plain single-session disc image.");
+  setBurn(1);
+  if (stageStatus) stageStatus.textContent = "Your disc is ready — the ISO has downloaded. 💿";
+  stageFinish(true);
+}
+
+// ---------------- interrupted-build offer ----------------
+function hideResumeOffer() {
+  const row = $("resumeRow");
+  if (row) row.hidden = true;
+}
+
+// At load: if a checkpoint survived, offer it. A complete one
+// (every track's frames present) can resume; a partial one can
+// only be discarded — re-encoding the missing tracks is out of
+// scope. Checkpoints older than 24h, and malformed ones, are
+// deleted silently.
+async function checkCheckpointOffer() {
+  let loaded = null;
+  try {
+    loaded = await ckptLoad();
+  } catch (e) {
+    return; // unreadable checkpoint store: nothing to offer
+  }
+  if (!loaded) return;
+  const { meta, frames } = loaded;
+  const valid = meta && typeof meta.startedAt === "number" &&
+    Array.isArray(meta.tracks) && meta.tracks.length > 0 &&
+    meta.tracks.length === meta.totalTracks &&
+    Array.isArray(meta.groups) && typeof meta.capacitySectors === "number";
+  if (!valid) { await ckptClear(); return; }
+  if (Date.now() - meta.startedAt > CKPT_MAX_AGE_MS) {
+    await ckptClear();
+    return;
+  }
+  const row = $("resumeRow");
+  const resumeBtn = $("resumeBuild");
+  const discardBtn = $("discardBuild");
+  if (!row || !resumeBtn || !discardBtn) return;
+  const present = frames.filter(Boolean).length;
+  const when = new Date(meta.startedAt).toLocaleString();
+  if (present === meta.totalTracks) {
+    log(`An interrupted build was found — ${meta.totalTracks} tracks, encoded and ready ` +
+      `(started ${when}). Resume it to author and download the ISO; nothing needs re-encoding.`);
+    resumeBtn.textContent =
+      `Resume interrupted build (${meta.totalTracks} tracks, encoded and ready)`;
+    resumeBtn.hidden = false;
+  } else {
+    log(`An interrupted build was found (started ${when}), but only ${present} of ` +
+      `${meta.totalTracks} tracks finished encoding — it can't be resumed without ` +
+      `re-encoding the rest. You can discard it below.`);
+    resumeBtn.hidden = true;
+  }
+  discardBtn.hidden = false;
+  row.hidden = false;
+}
+
+async function resumeCheckpoint() {
+  let loaded = null;
+  try {
+    loaded = await ckptLoad();
+  } catch (e) { /* handled as incomplete below */ }
+  if (!loaded || loaded.frames.some((f) => !f)) {
+    log("That checkpoint is no longer complete — it can't be resumed.", "err");
+    checkCheckpointOffer();
+    return;
+  }
+  const { meta, frames } = loaded;
+  hideResumeOffer();
+  clearLog();
+  log(`Resuming the interrupted build — authoring ${meta.totalTracks} tracks ` +
+    `from the checkpoint, no re-encoding.`);
+  $("build").disabled = true;
+  building = true;
+  try {
+    await stageLoad();
+    // The same one-time Wasm DES install the build path performs.
+    if (!desInitTried) {
+      desInitTried = true;
+      if (await initDesFast()) {
+        setDesImpl(desFastImpl);
+        log("Fast cipher ready (Wasm DES).");
+      }
+    }
+    const discTracks = meta.tracks.map((m, i) => ({
+      frames: frames[i], title: m.title, artist: m.artist, album: m.album,
+      frameSize: m.frameSize,
+    }));
+    await authorAndDownload(discTracks, meta.groups, meta.capacitySectors,
+      null, meta.outputName || outputFilename());
+    await ckptClear();
+  } catch (e) {
+    log("Resume failed: " + e.message, "err");
+    if (stageStatus) stageStatus.textContent = "Something went wrong — see the log below.";
+    stageFinish(false);
+    checkCheckpointOffer(); // the checkpoint is kept — offer it again
+  } finally {
+    building = false;
+    progressPhaseEnd();
+    refresh();
+  }
+}
+$("resumeBuild").addEventListener("click", resumeCheckpoint);
+$("discardBuild").addEventListener("click", async () => {
+  hideResumeOffer();
+  await ckptClear();
+  log("Interrupted build discarded.");
+});
 
 // ---------------- build ----------------
 $("build").addEventListener("click", async () => {
@@ -1207,9 +2067,33 @@ $("build").addEventListener("click", async () => {
     return;
   }
   clearLog();
+  hideResumeOffer();
   $("build").disabled = true;
+  building = true;
   try {
+    // Capacity gate, up front: if the planner can't fit this
+    // playlist on the blank even at its lowest settings, refuse
+    // before any encoding work happens.
+    const planNow = computePlan();
+    if (!planNow.fits) {
+      log(`Even at the lowest settings this playlist needs ` +
+        `${planNow.usedSectors.toLocaleString("en-US")} sectors, but the blank ` +
+        `holds ${blankSectors().toLocaleString("en-US")}. ` +
+        `Remove tracks or pick a bigger blank.`, "err");
+      if (stageStatus) stageStatus.textContent = "That playlist doesn't fit on this blank.";
+      return;
+    }
     await stageLoad();
+    // One-time: install the Wasm DES engine for authoring if it
+    // loads (byte-identical to the JS cipher, ~80x faster). If it
+    // doesn't, the JS cipher simply stays in place.
+    if (!desInitTried) {
+      desInitTried = true;
+      if (await initDesFast()) {
+        setDesImpl(desFastImpl);
+        log("Fast cipher ready (Wasm DES).");
+      }
+    }
     const groups = state.groups.filter((g) => g.tracks.length > 0);
     if (groups.length < state.groups.length)
       log("Note: empty groups are left off the disc.");
@@ -1225,45 +2109,61 @@ $("build").addEventListener("click", async () => {
       cursor += group.tracks.length;
     }
     const jobs = groups.flatMap((g) => g.tracks);
+    // The plan's per-track rungs become the encode frame sizes
+    // (jobs are in allTracks() order — the order the plan was
+    // computed over).
+    jobs.forEach((t, i) => { t.frameSize = frameSizeOf(planNow.assignments[i]); });
+    // Checkpoint this build before the first encode: the meta
+    // record alone (plus whatever frames land as encoding
+    // proceeds) is what a later page load needs to offer a
+    // resume. Replaces any older checkpoint.
+    ckptBegin({
+      buildId: [...crypto.getRandomValues(new Uint8Array(8))]
+        .map((b) => b.toString(16).padStart(2, "0")).join(""),
+      startedAt: Date.now(),
+      tracks: jobs.map((t) => ({
+        title: t.title, artist: t.artist, album: t.album,
+        frameSize: t.frameSize ?? FRAME_SIZE,
+      })),
+      groups: groupRanges,
+      capacitySectors: blankSectors(),
+      totalTracks,
+      outputName: outputFilename(),
+    });
+    document.querySelectorAll("#groups tr.done, #groupsMain tr.done")
+      .forEach((tr) => tr.classList.remove("done"));
+    progressPhaseBegin("enc",
+      jobs.map((t) => [t.id, Math.floor((t.samples || 0) / 2048) + 1]));
     let doneFrames = 0, doneCount = 0;
     await encodeAll(jobs, discTracks, (track, frames) => {
       doneCount++;
-      doneFrames += frames.length / 376;
+      doneFrames += frames.length / (track.frameSize ?? FRAME_SIZE);
       setBurn(totalEstFrames ? (doneFrames / totalEstFrames) * 0.97 : 0);
-      log(`  ${frames.length / 376} frames — “${track.title || track.name}” (${doneCount} of ${totalTracks})`);
+      setRowProgress(track, 1, ENC_GREEN);
+      progressPhaseTrack(track.id, frames.length / (track.frameSize ?? FRAME_SIZE));
+      log(`  ${frames.length / (track.frameSize ?? FRAME_SIZE)} frames — “${track.title || track.name}” (${doneCount} of ${totalTracks})`);
       if (stageStatus)
         stageStatus.textContent = `Writing — ${doneCount} of ${totalTracks} tracks encoded`;
+      const ckptIndex = jobs.indexOf(track);
+      if (ckptIndex >= 0) ckptSaveTrack(ckptIndex, frames);
+    }, (track, framesDone, framesTotal) => {
+      setRowProgress(track, framesTotal ? framesDone / framesTotal : 0, ENC_GREEN);
+      progressPhaseTrack(track.id, framesDone);
     });
-    if (stageStatus) stageStatus.textContent = "Finishing the disc…";
-    setBurn(0.99);
-    log("Authoring the disc…");
-    await new Promise((r) => setTimeout(r, 10));
-    const discId = crypto.getRandomValues(new Uint8Array(16));
-    const ivs = discTracks.map(() => crypto.getRandomValues(new Uint8Array(8)));
-    const { iso, stats } = buildDisc({
-      tracks: discTracks,
-      groups: groupRanges,
-      discId,
-      ivs,
-      capacitySectors: Number($("blank").value || 360000),
-      timestamp: { ms: Date.now(), tzOffsetMinutes: -new Date().getTimezoneOffset() },
-    });
-    const blob = new Blob([iso], { type: "application/octet-stream" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "atrac-disc.iso";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    log(`Done: ${stats.trackCount} tracks, ${(stats.isoBytes / 1e6).toFixed(1)} MB ISO downloaded.`);
-    log("Burn the ISO as a plain single-session disc image.");
-    setBurn(1);
-    if (stageStatus) stageStatus.textContent = "Your disc is ready — the ISO has downloaded. 💿";
-    stageFinish(true);
+    await authorAndDownload(discTracks, groupRanges, blankSectors(),
+      jobs, outputFilename());
+    // The ISO is downloaded: the checkpoint has done its job.
+    // (On a build error the catch below keeps it — a later load
+    // offers whatever resume/discard applies.)
+    ckptClear();
   } catch (e) {
+    for (const t of allTracks()) clearRowProgress(t, false);
     log("Build failed: " + e.message, "err");
     if (stageStatus) stageStatus.textContent = "Something went wrong — see the log below.";
     stageFinish(false);
   } finally {
+    building = false;
+    progressPhaseEnd();
     refresh();
   }
 });
@@ -1276,14 +2176,49 @@ for (const [sectors, label] of BLANKS) {
   o.textContent = label;
   blankSel.appendChild(o);
 }
-blankSel.value = "360000";
-blankSel.addEventListener("change", refresh);
-
-$("addGroup").addEventListener("click", () => {
-  if (intakeBlocked()) return;
-  state.groups.push({ name: `Group ${state.groups.length + 1}`, tracks: [] });
-  render(); refresh();
+const blankCustomOpt = document.createElement("option");
+blankCustomOpt.value = "custom";
+blankCustomOpt.textContent = "Custom…";
+blankSel.appendChild(blankCustomOpt);
+// Restore the saved choice (a preset, or Custom with its MB
+// size). Anything unrecognized leaves the 80 min default.
+blankSel.value = settings.blankChoice;
+if (!blankSel.value) blankSel.value = "360000";
+function syncBlankCustomRow() {
+  const custom = blankSel.value === "custom";
+  $("blankCustomRow").hidden = !custom;
+  const inp = $("blankCustomMB");
+  if (document.activeElement !== inp)
+    inp.value = settings.blankCustomMB ?? "";
+  const mb = Number(settings.blankCustomMB);
+  $("blankCustomInfo").textContent = !custom ? ""
+    : (isFinite(mb) && mb > 0)
+      ? `= ${blankSectors().toLocaleString("en-US")} sectors`
+      : "= invalid size — the 80 min blank (360,000 sectors) is used";
+}
+syncBlankCustomRow();
+blankSel.addEventListener("change", () => {
+  settings.blankChoice = blankSel.value;
+  saveSettings();
+  syncBlankCustomRow();
+  refresh();
 });
+$("blankCustomMB").addEventListener("input", (e) => {
+  const v = parseFloat(e.target.value);
+  settings.blankCustomMB = isFinite(v) ? v : null;
+  saveSettings();
+  syncBlankCustomRow();
+  refresh();
+});
+
+function addGroupClicked() {
+  if (intakeBlocked()) return;
+  state.groups.push({ name: groupNameFor(state.groups.length + 1), tracks: [] });
+  render(); refresh();
+}
+$("addGroup").addEventListener("click", addGroupClicked);
+const addGroupMainBtn = $("addGroupMain");
+if (addGroupMainBtn) addGroupMainBtn.addEventListener("click", addGroupClicked);
 
 // While a disc is imported the list is that disc, read-only:
 // starting a new one means clearing the import first.
@@ -1303,9 +2238,22 @@ function isAudioFile(f) {
   const ext = dot >= 0 ? f.name.slice(dot + 1).toLowerCase() : "";
   return AUDIO_EXTS.includes(ext) || (f.type && f.type.startsWith("audio/"));
 }
+// After an intake, an empty first group is an eyesore and an
+// extra click (Lola, 2026-11-24): once real content exists in a
+// later group, an empty group left at the front (one added by
+// hand and never filled) goes away on its own. Only ever the
+// first group, only when it holds no tracks, and never the
+// only group.
+function dropEmptyFirstGroup() {
+  if (state.groups.length > 1 && state.groups[0].tracks.length === 0) {
+    state.groups.shift();
+    render(); refresh();
+  }
+}
 async function addFilesSerial(files) {
   if (intakeBlocked()) return;
   for (const f of files) await addFile(f);
+  dropEmptyFirstGroup();
 }
 async function addCollected(collected, skipped) {
   if (intakeBlocked()) return;
@@ -1338,6 +2286,7 @@ async function addCollected(collected, skipped) {
       (skipped ? `, skipped ${skipped} (not audio, or deeper than 2 folders)` : "") + ".");
   for (const [name, g] of folderGroups)
     log(`Folder “${name}” became a group (${g.tracks.length} track${g.tracks.length === 1 ? "" : "s"}).`);
+  dropEmptyFirstGroup();
 }
 function readAllEntries(dirEntry) {
   return new Promise((resolve, reject) => {
@@ -1370,62 +2319,234 @@ async function walkEntry(entry, depth, out, stats) {
   }
 }
 
-const drop = $("drop");
-drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
-drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-drop.addEventListener("drop", async (e) => {
-  e.preventDefault();
-  drop.classList.remove("over");
-  const items = e.dataTransfer.items;
-  let usedEntries = false;
-  if (items && items.length && typeof items[0].webkitGetAsEntry === "function") {
-    const entries = [...items].map((i) => i.webkitGetAsEntry()).filter(Boolean);
-    if (entries.some((en) => en.isDirectory)) {
-      usedEntries = true;
-      const collected = [], stats = { skipped: 0 };
-      for (const en of entries) await walkEntry(en, 0, collected, stats);
-      addCollected(collected, stats.skipped);
+// One intake wiring for both library views (the Playlist
+// window's drop zone and the main page's): same handlers, same
+// shared state — only the elements differ.
+function wireIntake(dropEl, pickerEl, folderPickerEl) {
+  if (!dropEl) return;
+  dropEl.addEventListener("dragover", (e) => { e.preventDefault(); dropEl.classList.add("over"); });
+  dropEl.addEventListener("dragleave", () => dropEl.classList.remove("over"));
+  dropEl.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    dropEl.classList.remove("over");
+    const items = e.dataTransfer.items;
+    let usedEntries = false;
+    if (items && items.length && typeof items[0].webkitGetAsEntry === "function") {
+      const entries = [...items].map((i) => i.webkitGetAsEntry()).filter(Boolean);
+      if (entries.some((en) => en.isDirectory)) {
+        usedEntries = true;
+        const collected = [], stats = { skipped: 0 };
+        for (const en of entries) await walkEntry(en, 0, collected, stats);
+        addCollected(collected, stats.skipped);
+      }
     }
-  }
-  if (!usedEntries) await addFilesSerial([...e.dataTransfer.files]);
+    if (!usedEntries) await addFilesSerial([...e.dataTransfer.files]);
+  });
+  if (pickerEl) pickerEl.addEventListener("change", (e) => {
+    addFilesSerial([...e.target.files]);
+    e.target.value = "";
+  });
+  if (folderPickerEl) folderPickerEl.addEventListener("change", async (e) => {
+    const collected = [];
+    let skipped = 0;
+    for (const f of e.target.files) {
+      const rel = f.webkitRelativePath || f.name;
+      const depth = rel.split("/").length - 2;
+      if (depth <= 2 && isAudioFile(f)) collected.push({ file: f, path: rel });
+      else skipped++;
+    }
+    await addCollected(collected, skipped);
+    e.target.value = "";
+  });
+}
+wireIntake($("drop"), $("picker"), $("folderPicker"));
+wireIntake($("dropMain"), $("pickerMain"), $("folderPickerMain"));
+
+// One "Add music…" button per drop zone (Corrections round 2):
+// the two native file inputs are hidden and only ever triggered
+// from here. The button opens a small Win7-styled menu with the
+// two destinations — Files… and Folder… — so there is exactly
+// one visible control, in the app's own chrome.
+function closeAddMenus() {
+  document.querySelectorAll(".addmenu:not([hidden])").forEach((m) => {
+    m.hidden = true;
+    const b = m.closest(".addwrap")?.querySelector(".addmusic");
+    if (b) b.setAttribute("aria-expanded", "false");
+  });
+}
+function wireAddButton(btn, menu, pickerEl, folderPickerEl) {
+  if (!btn || !menu) return;
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const opening = menu.hidden;
+    closeAddMenus();
+    if (opening) {
+      menu.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+    }
+  });
+  menu.addEventListener("click", (e) => {
+    const item = e.target.closest("[data-add]");
+    if (!item) return;
+    closeAddMenus();
+    if (item.dataset.add === "files") { if (pickerEl) pickerEl.click(); }
+    else if (item.dataset.add === "folder") { if (folderPickerEl) folderPickerEl.click(); }
+  });
+  menu.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { closeAddMenus(); btn.focus(); }
+  });
+}
+wireAddButton($("addBtn"), $("addMenu"), $("picker"), $("folderPicker"));
+wireAddButton($("addBtnMain"), $("addMenuMain"), $("pickerMain"), $("folderPickerMain"));
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".addwrap")) closeAddMenus();
 });
-$("picker").addEventListener("change", (e) => {
-  addFilesSerial([...e.target.files]);
-  e.target.value = "";
-});
-$("folderPicker").addEventListener("change", async (e) => {
-  const collected = [];
-  let skipped = 0;
-  for (const f of e.target.files) {
-    const rel = f.webkitRelativePath || f.name;
-    const depth = rel.split("/").length - 2;
-    if (depth <= 2 && isAudioFile(f)) collected.push({ file: f, path: rel });
-    else skipped++;
-  }
-  await addCollected(collected, skipped);
-  e.target.value = "";
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeAddMenus();
 });
 
 render();
 refresh();
 
-// ---------------- the Aero window buttons (Claude's wiring) ----------------
+// ---------------- the main window: buttons, drag, resize ----------------
+// The main window gets the same frame treatment as the Playlist
+// and Settings windows: draggable by its title bar and resizable
+// from every edge and corner, through the shared attach*
+// machinery. It starts CSS-centered at its natural size; the
+// first drag or resize switches it to explicit geometry at the
+// rect it already occupies (no visual jump), and that rect
+// persists in localStorage — clamped back into the viewport on
+// load, so a window parked on a bigger screen is never lost.
+// Maximize and roll-up keep working as before: entering either
+// suspends the explicit geometry and leaving restores it.
 const winEl = $("win");
 if (winEl) {
   const bMin = $("bMin"), bMax = $("bMax"), bClose = $("bClose");
-  if (bMax) bMax.addEventListener("click", () => {
+  const MAINWIN_KEY = "wrightdisc-mainwin-v1";
+  let maxedSaved = null;   // inline geometry suspended while .maxed
+  let rolledSavedH = null; // inline height suspended while .rolled
+
+  function winGeometry() {
+    const s = winEl.style;
+    return { left: s.left, top: s.top, width: s.width, height: s.height,
+             transform: s.transform, maxHeight: s.maxHeight };
+  }
+  function applyWinGeometry(g) {
+    const s = winEl.style;
+    s.left = g.left; s.top = g.top; s.width = g.width; s.height = g.height;
+    s.transform = g.transform; s.maxHeight = g.maxHeight;
+  }
+  function clampWinRect(r) {
+    const width = Math.max(320, Math.min(r.width, window.innerWidth));
+    const height = Math.max(180, Math.min(r.height, window.innerHeight));
+    return {
+      width, height,
+      left: Math.max(-width + 120, Math.min(window.innerWidth - 120, r.left)),
+      top: Math.max(0, Math.min(window.innerHeight - 48, r.top)),
+    };
+  }
+  function materializeWin() {
+    if (winEl.classList.contains("maxed") || winEl.style.left) return;
+    const r = winEl.getBoundingClientRect();
+    const s = winEl.style;
+    s.left = r.left + "px";
+    s.top = r.top + "px";
+    s.width = r.width + "px";
+    // While rolled up, the height belongs to the roll state —
+    // leave it CSS-driven.
+    if (!winEl.classList.contains("rolled")) s.height = r.height + "px";
+    s.transform = "none";
+    s.maxHeight = "none";
+  }
+  function saveWinRect() {
+    const s = winEl.style;
+    if (!s.left || !s.height) return; // no full explicit rect yet
+    try {
+      localStorage.setItem(MAINWIN_KEY, JSON.stringify({
+        left: s.left, top: s.top, width: s.width, height: s.height,
+      }));
+    } catch { /* storage unavailable */ }
+  }
+  function unroll() {
+    if (!winEl.classList.contains("rolled")) return;
     winEl.classList.remove("rolled");
-    winEl.classList.toggle("maxed");
-  });
-  if (bMin) bMin.addEventListener("click", () =>
-    winEl.classList.toggle("rolled"));
+    winEl.style.height = rolledSavedH !== null ? rolledSavedH : "";
+    rolledSavedH = null;
+  }
+  function toggleMax() {
+    unroll();
+    if (winEl.classList.contains("maxed")) {
+      winEl.classList.remove("maxed");
+      if (maxedSaved) { applyWinGeometry(maxedSaved); maxedSaved = null; }
+    } else {
+      maxedSaved = winGeometry();
+      applyWinGeometry({ left: "", top: "", width: "", height: "",
+                         transform: "", maxHeight: "" });
+      winEl.classList.add("maxed");
+    }
+  }
+  function toggleRoll() {
+    if (winEl.classList.contains("maxed")) toggleMax();
+    if (winEl.classList.contains("rolled")) { unroll(); return; }
+    if (winEl.style.height) {
+      rolledSavedH = winEl.style.height;
+      winEl.style.height = "";
+    }
+    winEl.classList.add("rolled");
+  }
+  if (bMax) bMax.addEventListener("click", toggleMax);
+  if (bMin) bMin.addEventListener("click", toggleRoll);
   if (bClose) bClose.addEventListener("click", () => {
-    winEl.classList.remove("rolled");
+    unroll();
     log("Close is disabled in this demo. 😉");
   });
   const tb = winEl.querySelector(".titlebar");
   if (tb) tb.addEventListener("dblclick", (e) => {
     if (!e.target.closest(".wbtn") && bMax) bMax.click();
+  });
+  // Restore a persisted rect, clamped into this viewport.
+  try {
+    const saved = JSON.parse(localStorage.getItem(MAINWIN_KEY) || "null");
+    if (saved) {
+      const r = { left: parseFloat(saved.left), top: parseFloat(saved.top),
+                  width: parseFloat(saved.width), height: parseFloat(saved.height) };
+      if ([r.left, r.top, r.width, r.height].every(Number.isFinite)) {
+        const c = clampWinRect(r);
+        const s = winEl.style;
+        s.left = c.left + "px"; s.top = c.top + "px";
+        s.width = c.width + "px"; s.height = c.height + "px";
+        s.transform = "none"; s.maxHeight = "none";
+      }
+    }
+  } catch { /* no usable saved rect: the CSS-centered default stands */ }
+  // Dragging out of the maximized state restores the window
+  // first (the Windows 7 gesture); resizing is vetoed while
+  // maxed or rolled, when the handles are hidden anyway.
+  attachTitlebarDrag(winEl, {
+    clampGrab: true,
+    onStart: () => {
+      if (winEl.classList.contains("maxed")) toggleMax();
+      materializeWin();
+      return true;
+    },
+    onDone: saveWinRect,
+  });
+  attachResizeHandles(winEl, {
+    onStart: () => {
+      if (winEl.classList.contains("maxed") ||
+          winEl.classList.contains("rolled")) return false;
+      materializeWin();
+      return true;
+    },
+    onDone: saveWinRect,
+  });
+  // If the browser window shrinks, keep the main window reachable.
+  window.addEventListener("resize", () => {
+    if (winEl.classList.contains("maxed") || !winEl.style.left) return;
+    const r = winEl.getBoundingClientRect();
+    const c = clampWinRect({ left: r.left, top: r.top, width: r.width, height: r.height });
+    if (Math.abs(c.left - r.left) > 0.5) winEl.style.left = c.left + "px";
+    if (Math.abs(c.top - r.top) > 0.5) winEl.style.top = c.top + "px";
   });
 }
 
@@ -1524,6 +2645,7 @@ const MODES = {
   }
 };
 function wallpaperSVG(p, aspect = 16 / 9) {
+  if (p.gen === 2) return claudeWallpaperSVG(p, aspect);
   const r = rng(p.seed);
   const DW = 1600, H = 900;
   const W = Math.round(H * Math.min(3.6, Math.max(0.45, aspect)));
@@ -1556,9 +2678,268 @@ function wallpaperSVG(p, aspect = 16 / 9) {
   return `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${W} ${H}' preserveAspectRatio='xMidYMid slice'><defs>${defs}</defs>${body}</svg>`;
 }
 
+// ---------------- Wallpaper pack: Claude's autoscale set ----------------
+// Twenty-seven more palettes, from Claude's standalone wallpaper pages
+// (the more-wallpapers-autoscale set). Those palettes were designed
+// against his own generator — a mulberry32 RNG, mode implementations
+// that differ in detail from the burn-aero set above (randomized beam
+// origins, variable layer counts), and a shell that randomizes the
+// background gradient direction, the glow placement, and a mirror
+// flip. Rendering them through the code above would silently change
+// the art, so they render through a faithful port of HIS generator
+// (mulberry32 + CLAUDE_MODES + claudeWallpaperSVG below), selected by
+// gen: 2. The original ten palettes have no gen flag and keep the
+// exact code path they always had. The new palettes are APPENDED to
+// PALETTES, so a stored wallMode index of 0-9 keeps its meaning.
+PALETTES.push(
+  { name: 'Ruby Ribbons',   gen: 2, mode: 'ribbons', seed: 101, bg: ['#2a0208', '#a30f2a', '#ff7a8a'], glow: '#ffd0d6', rib: ['#ff9aa8', '#e0304f', '#ffffff', '#8a0a22'] },
+  { name: 'Ice Ribbons',    gen: 2, mode: 'ribbons', seed: 112, bg: ['#06243a', '#2a86c8', '#c8f0ff'], glow: '#ffffff', rib: ['#d8f6ff', '#6cc4f0', '#ffffff', '#1d6ea8'] },
+  { name: 'Amber Ribbons',  gen: 2, mode: 'ribbons', seed: 123, bg: ['#2a1000', '#b4560c', '#ffd27a'], glow: '#fff2c0', rib: ['#ffe3a0', '#ff9a2e', '#ffffff', '#a84a08'] },
+  { name: 'Fuchsia Beams',  gen: 2, mode: 'beams',   seed: 134, bg: ['#2a0430', '#a01c9a', '#ffb0f0'], glow: '#ffe0fa', rib: ['#ffc0f4', '#ff5fd8', '#ffffff', '#7a1a80'] },
+  { name: 'Sky Beams',      gen: 2, mode: 'beams',   seed: 145, bg: ['#0a2f6a', '#3a8fe0', '#d8f0ff'], glow: '#ffffff', rib: ['#e8f6ff', '#7fc0ff', '#ffffff', '#2d6fc0'] },
+  { name: 'Emerald Beams',  gen: 2, mode: 'beams',   seed: 156, bg: ['#021c14', '#0e7a52', '#b8ffd8'], glow: '#eaffd8', rib: ['#c8ffe0', '#40e090', '#ffffff', '#0a7050'] },
+  { name: 'Lime Silk',      gen: 2, mode: 'waves',   seed: 167, bg: ['#0e2a02', '#4a9a10', '#d8ff7a'], glow: '#f4ffc0', rib: ['#e0ff90', '#8ae030', '#ffffff', '#3a7a0a'] },
+  { name: 'Crimson Silk',   gen: 2, mode: 'waves',   seed: 178, bg: ['#2a0a10', '#b02a3a', '#ffb0a0'], glow: '#ffe4d8', rib: ['#ffc0b0', '#ff6a60', '#ffffff', '#8a1a2a'] },
+  { name: 'Midnight Silk',  gen: 2, mode: 'waves',   seed: 189, bg: ['#02061a', '#14308a', '#7a9aff'], glow: '#c8d8ff', rib: ['#a8c0ff', '#4a6aff', '#ffffff', '#12288a'] },
+  { name: 'Peach Bokeh',    gen: 2, mode: 'bokeh',   seed: 190, bg: ['#4a1a0a', '#e0703a', '#ffd8b8'], glow: '#fff0e0', rib: ['#ffd8b8', '#ff9a6a', '#ffffff', '#a8441a'] },
+  { name: 'Mint Bokeh',     gen: 2, mode: 'bokeh',   seed: 201, bg: ['#04302a', '#1aa890', '#c0fff0'], glow: '#f0fffa', rib: ['#c8fff0', '#50e0c8', '#ffffff', '#0a7a68'] },
+  { name: 'Lilac Bokeh',    gen: 2, mode: 'bokeh',   seed: 212, bg: ['#2a1048', '#8a50d0', '#e8d0ff'], glow: '#faf0ff', rib: ['#ecd8ff', '#b080f0', '#ffffff', '#5a2a98'] },
+  { name: 'Cobalt Twist',   gen: 2, mode: 'swirl',   seed: 223, bg: ['#020a2a', '#0a40c0', '#70c0ff'], glow: '#c0e4ff', rib: ['#a0d4ff', '#2a80ff', '#ffffff', '#0a2a90'] },
+  { name: 'Magenta Twist',  gen: 2, mode: 'swirl',   seed: 234, bg: ['#240230', '#a0189a', '#ff90e0'], glow: '#ffd0f4', rib: ['#ffb0ec', '#ff4ad0', '#ffffff', '#701070'] },
+  { name: 'Copper Twist',   gen: 2, mode: 'swirl',   seed: 245, bg: ['#1a0c04', '#8a4a18', '#f0b878'], glow: '#ffe4c0', rib: ['#ffd0a0', '#d88a40', '#ffffff', '#6a3410'] },
+  { name: 'Arctic Aurora',  gen: 2, mode: 'aurora',  seed: 256, bg: ['#020e22', '#1a5aa8', '#a0e8ff'], glow: '#d8f6ff', rib: ['#b0f0ff', '#5ac8f8', '#ffffff', '#1a64a8'] },
+  { name: 'Violet Aurora',  gen: 2, mode: 'aurora',  seed: 267, bg: ['#0e0430', '#5a2ab0', '#e0a8ff'], glow: '#f0d8ff', rib: ['#e0b8ff', '#a060ff', '#ffffff', '#4a1a98'] },
+  { name: 'Dawn Aurora',    gen: 2, mode: 'aurora',  seed: 278, bg: ['#1a0a2a', '#c04a7a', '#ffd8a0'], glow: '#fff0c8', rib: ['#ffd0b0', '#ff7a90', '#ffffff', '#8a2a6a'] },
+  { name: 'Sonar Ripples',  gen: 2, mode: 'ripples', seed: 289, bg: ['#02181e', '#0a7a8a', '#80f0f0'], glow: '#d0ffff', rib: ['#a0ffff', '#30c8d8', '#ffffff', '#0a6a7a'] },
+  { name: 'Ink Ripples',    gen: 2, mode: 'ripples', seed: 290, bg: ['#05050f', '#2a2a7a', '#8a8aff'], glow: '#d0d0ff', rib: ['#b8b8ff', '#6a6aff', '#ffffff', '#2a2a90'] },
+  { name: 'Ember Ripples',  gen: 2, mode: 'ripples', seed: 301, bg: ['#240400', '#c02a0a', '#ffa060'], glow: '#ffe0b0', rib: ['#ffc080', '#ff6a30', '#ffffff', '#8a1a08'] },
+  { name: 'Azure Orbs',     gen: 2, mode: 'orbs',    seed: 312, bg: ['#031a4d', '#1a68d0', '#a0e0ff'], glow: '#e0f6ff', rib: ['#a8e4ff', '#4aa8ff', '#ffffff', '#1a5ab8'] },
+  { name: 'Jade Orbs',      gen: 2, mode: 'orbs',    seed: 323, bg: ['#032a1a', '#18a060', '#b0ffc8'], glow: '#e8fff0', rib: ['#b8ffd0', '#40d890', '#ffffff', '#0a7a48'] },
+  { name: 'Orchid Orbs',    gen: 2, mode: 'orbs',    seed: 334, bg: ['#2a0a3a', '#9a3ab8', '#ffc0f0'], glow: '#fff0fc', rib: ['#ffd0f4', '#e070e8', '#ffffff', '#6a1a88'] },
+  { name: 'Silver Stripes', gen: 2, mode: 'stripes', seed: 345, bg: ['#10141a', '#4a5a6e', '#dfe8f4'], glow: '#ffffff', rib: ['#e8f0fa', '#9aaac0', '#ffffff', '#3a4a60'] },
+  { name: 'Teal Stripes',   gen: 2, mode: 'stripes', seed: 356, bg: ['#021a22', '#0a7a8e', '#a8f4f0'], glow: '#e0ffff', rib: ['#b8fff8', '#30c8c8', '#ffffff', '#0a6a78'] },
+  { name: 'Orange Stripes', gen: 2, mode: 'stripes', seed: 367, bg: ['#240800', '#d0501a', '#ffd090'], glow: '#fff0d0', rib: ['#ffe0a8', '#ff8a3a', '#ffffff', '#9a3a0a'] }
+);
+// Claude's generator, ported faithfully: mulberry32 RNG, his nine
+// mode implementations, and his build() shell. His design canvas is
+// 1600x900 (CLAUDE_DW x CLAUDE_H); body art is drawn on it and
+// stretched sideways, "over" art is drawn at true size and angle.
+// The only adaptations are namespacing (CLAUDE_* / claude* so nothing
+// collides with the burn-aero generator above) and passing the
+// canvas constants in place of his globals.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const CLAUDE_DW = 1600, CLAUDE_H = 900;
+const claudeDots = (r, W, n) => {
+  let s = '';
+  for (let i = 0; i < n; i++) {
+    s += `<circle cx='${(r() * W).toFixed(0)}' cy='${(r() * CLAUDE_H).toFixed(0)}' r='${(2 + r() * 9).toFixed(1)}' fill='#fff' fill-opacity='${(0.05 + r() * 0.2).toFixed(2)}'/>`;
+  }
+  return s;
+};
+const CLAUDE_MODES = {};
+CLAUDE_MODES.ribbons = (p, r, W) => {
+  let defs = '', body = '';
+  const nLines = 30 + Math.floor(r() * 10);
+  for (let i = 0; i < nLines; i++) {
+    const y = 40 + i * (880 / nLines), a = 80 + r() * 160, b = 60 + r() * 200;
+    body += `<path d='M-50 ${f1(y)} C 400 ${f1(y - a)}, 950 ${f1(y + b)}, 1650 ${f1(y - a / 2)}' fill='none' stroke='#fff' stroke-opacity='${(0.05 + r() * 0.14).toFixed(2)}' stroke-width='${(0.6 + r() * 1.1).toFixed(1)}'/>`;
+  }
+  const nRib = 6 + Math.floor(r() * 2);
+  for (let k = 0; k < nRib; k++) {
+    const c1 = p.rib[k % 4], c2 = p.rib[(k + 1) % 4];
+    defs += `<linearGradient id='r${k}' x1='0' y1='0' x2='1' y2='0'><stop offset='0' stop-color='${c1}' stop-opacity='0'/><stop offset='.35' stop-color='${c1}' stop-opacity='.55'/><stop offset='.75' stop-color='${c2}' stop-opacity='.45'/><stop offset='1' stop-color='${c2}' stop-opacity='0'/></linearGradient>`;
+    const y = 120 + r() * 620, a1 = 120 + r() * 260, a2 = 120 + r() * 260, a3 = 80 + r() * 220;
+    const h1 = 26 + r() * 70, h2 = 26 + r() * 110;
+    body += `<path d='M-100 ${f1(y)} C 420 ${f1(y - a1)}, 960 ${f1(y + a2)}, 1700 ${f1(y - a3)} L 1700 ${f1(y - a3 + h2)} C 960 ${f1(y + a2 + h1)}, 420 ${f1(y - a1 + h1)}, -100 ${f1(y + h2)} Z' fill='url(#r${k})'/>`;
+    body += `<path d='M-100 ${f1(y)} C 420 ${f1(y - a1)}, 960 ${f1(y + a2)}, 1700 ${f1(y - a3)}' fill='none' stroke='#fff' stroke-opacity='.35' stroke-width='1.2'/>`;
+  }
+  return { defs, body, over: '' };
+};
+CLAUDE_MODES.beams = (p, r, W) => {
+  const ox = 1000 + r() * 500, oy = -140 - r() * 60;
+  const defs = `<radialGradient id='bm' cx='${f1(ox)}' cy='${f1(oy)}' r='1700' gradientUnits='userSpaceOnUse'><stop offset='0' stop-color='#fff' stop-opacity='.7'/><stop offset='.6' stop-color='${p.glow}' stop-opacity='.25'/><stop offset='1' stop-color='${p.glow}' stop-opacity='0'/></radialGradient>`;
+  let body = '';
+  const n = 14 + Math.floor(r() * 6), base = 1.62 + r() * 0.2, step = 0.058 + r() * 0.02;
+  for (let i = 0; i < n; i++) {
+    const a = base + i * step + r() * 0.04, w = 0.012 + r() * 0.05;
+    const x1 = ox + 2200 * Math.cos(a - w), y1 = oy + 2200 * Math.sin(a - w);
+    const x2 = ox + 2200 * Math.cos(a + w), y2 = oy + 2200 * Math.sin(a + w);
+    body += `<polygon points='${f1(ox)},${f1(oy)} ${f1(x1)},${f1(y1)} ${f1(x2)},${f1(y2)}' fill='url(#bm)' opacity='${(0.25 + r() * 0.6).toFixed(2)}'/>`;
+  }
+  const y0 = 480 + r() * 80;
+  for (let i = 0; i < 9; i++) {
+    const y = y0 + i * 38, a = 60 + r() * 120;
+    body += `<path d='M-50 ${f1(y)} C 450 ${f1(y - a)}, 1000 ${f1(y + a)}, 1650 ${f1(y - a * 1.5)}' fill='none' stroke='${p.rib[i % 4]}' stroke-opacity='${(0.2 + r() * 0.3).toFixed(2)}' stroke-width='${(0.8 + r() * 1.6).toFixed(1)}'/>`;
+  }
+  return { defs, body, over: '' };
+};
+CLAUDE_MODES.waves = (p, r, W) => {
+  let defs = '', body = '';
+  const layers = 5 + Math.floor(r() * 3), yStart = 240 + r() * 140, gap = 85 + r() * 35;
+  for (let k = 0; k < layers; k++) {
+    const c = p.rib[k % 4];
+    const y0 = yStart + k * gap, amp = 60 + r() * 110, amp2 = 50 + r() * 90, mid = 900 + r() * 200;
+    defs += `<linearGradient id='w${k}' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='${c}' stop-opacity='.6'/><stop offset='1' stop-color='${c}' stop-opacity='.04'/></linearGradient>`;
+    const top = `M-50 ${f1(y0)} C ${f1(250 + r() * 150)} ${f1(y0 - amp)}, ${f1(600 + r() * 200)} ${f1(y0 + amp)}, ${f1(mid)} ${f1(y0)} S 1450 ${f1(y0 - amp2)}, 1700 ${f1(y0 + amp2 * 0.4)}`;
+    body += `<path d='${top} L 1700 950 L -50 950 Z' fill='url(#w${k})'/>`;
+    body += `<path d='${top}' fill='none' stroke='#fff' stroke-opacity='.4' stroke-width='1.4'/>`;
+  }
+  return { defs, body, over: '' };
+};
+CLAUDE_MODES.bokeh = (p, r, W) => {
+  const defs = `<radialGradient id='bkA'><stop offset='0' stop-color='${p.glow}' stop-opacity='.9'/><stop offset='.7' stop-color='${p.glow}' stop-opacity='.35'/><stop offset='1' stop-color='${p.glow}' stop-opacity='0'/></radialGradient><radialGradient id='bkB'><stop offset='0' stop-color='${p.rib[0]}' stop-opacity='.8'/><stop offset='1' stop-color='${p.rib[1]}' stop-opacity='0'/></radialGradient>`;
+  let body = '', over = '';
+  const n = 22 + Math.floor(r() * 8);
+  for (let i = 0; i < n; i++) {
+    const cx = r() * W, cy = r() * CLAUDE_H, rad = 40 + r() * 150;
+    over += `<circle cx='${cx.toFixed(0)}' cy='${cy.toFixed(0)}' r='${rad.toFixed(0)}' fill='url(#${i % 3 ? 'bkA' : 'bkB'})' opacity='${(0.18 + r() * 0.4).toFixed(2)}'/>`;
+    if (i % 4 === 0) over += `<circle cx='${cx.toFixed(0)}' cy='${cy.toFixed(0)}' r='${(rad * 0.55).toFixed(0)}' fill='none' stroke='#fff' stroke-opacity='${(0.15 + r() * 0.2).toFixed(2)}' stroke-width='1.2'/>`;
+  }
+  for (let i = 0; i < 12; i++) {
+    const y = 100 + i * 60, a = 70 + r() * 150;
+    body += `<path d='M-50 ${y} C 450 ${f1(y + a)}, 1000 ${f1(y - a)}, 1650 ${f1(y + a / 2)}' fill='none' stroke='#fff' stroke-opacity='${(0.06 + r() * 0.12).toFixed(2)}' stroke-width='1'/>`;
+  }
+  return { defs, body, over };
+};
+CLAUDE_MODES.swirl = (p, r, W) => {
+  let body = '';
+  for (let b = 0; b < 2; b++) {
+    const y1 = b ? 780 + r() * 100 : 560 + r() * 240;
+    const y2 = b ? 400 + r() * 240 : 90 + r() * 200;
+    const c1 = b ? 880 : 780, k1 = 520 + r() * 380, c2 = b ? 440 : 60, k2 = 520 + r() * 380;
+    const n = b ? 30 : 46, peak = b ? 0.26 : 0.34;
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1), op = (0.07 + peak * Math.sin(Math.PI * t)).toFixed(2);
+      body += `<path d='M-60 ${f1(y1)} C 480 ${f1(c1 - k1 * t)}, 1080 ${f1(c2 + k2 * t)}, 1660 ${f1(y2)}' fill='none' stroke='${p.rib[(i + b) % 4]}' stroke-opacity='${op}' stroke-width='${(0.6 + r() * 0.8).toFixed(1)}'/>`;
+    }
+  }
+  return { defs: '', body, over: '' };
+};
+CLAUDE_MODES.aurora = (p, r, W) => {
+  let defs = `<filter id='bl' x='-20%' y='-20%' width='140%' height='140%'><feGaussianBlur stdDeviation='22'/></filter>`;
+  let body = `<g filter='url(#bl)'>`;
+  for (let k = 0; k < 7; k++) {
+    const c = p.rib[k % 4];
+    defs += `<linearGradient id='au${k}' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='${c}' stop-opacity='0'/><stop offset='.5' stop-color='${c}' stop-opacity='.65'/><stop offset='1' stop-color='${c}' stop-opacity='0'/></linearGradient>`;
+    const x0 = -100 + k * 240 + r() * 120, w = 90 + r() * 170, a = 80 + r() * 220, b = 80 + r() * 220, d = 60 + r() * 200;
+    body += `<path d='M${f1(x0)} -60 C ${f1(x0 + a)} 260, ${f1(x0 - b)} 560, ${f1(x0 + d)} 980 L ${f1(x0 + d + w)} 980 C ${f1(x0 - b + w)} 560, ${f1(x0 + a + w)} 260, ${f1(x0 + w)} -60 Z' fill='url(#au${k})'/>`;
+  }
+  body += '</g>';
+  for (let i = 0; i < 14; i++) {
+    const x = 40 + i * 115 + r() * 40, a = 60 + r() * 160;
+    body += `<path d='M${f1(x)} -20 C ${f1(x + a)} 280, ${f1(x - a)} 600, ${f1(x + a / 2)} 940' fill='none' stroke='#fff' stroke-opacity='${(0.06 + r() * 0.14).toFixed(2)}' stroke-width='1'/>`;
+  }
+  return { defs, body, over: '' };
+};
+CLAUDE_MODES.ripples = (p, r, W) => {
+  const defs = `<radialGradient id='rc'><stop offset='0' stop-color='#fff' stop-opacity='.9'/><stop offset='.3' stop-color='${p.glow}' stop-opacity='.4'/><stop offset='1' stop-color='${p.glow}' stop-opacity='0'/></radialGradient>`;
+  let body = '', over = '';
+  const squash = 0.3 + r() * 0.2;
+  const rings = (fx, fy, n, maxR, strength) => {
+    let s = `<ellipse cx='${f1(fx)}' cy='${f1(fy)}' rx='${f1(maxR * 0.2)}' ry='${f1(maxR * 0.2 * squash * 1.6)}' fill='url(#rc)' opacity='${strength.toFixed(2)}'/>`;
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1), rad = 22 + maxR * Math.pow(t, 1.45);
+      const op = (strength * (0.62 * Math.pow(1 - t, 1.2) + 0.05)).toFixed(2);
+      const sw = (0.8 + 2.6 * (1 - t)).toFixed(1);
+      const col = i % 5 === 2 ? '#fff' : p.rib[i % 2];
+      s += `<ellipse cx='${f1(fx)}' cy='${f1(fy)}' rx='${f1(rad)}' ry='${f1(rad * squash)}' fill='none' stroke='${col}' stroke-opacity='${op}' stroke-width='${sw}'/>`;
+      if (i % 6 === 0) s += `<ellipse cx='${f1(fx)}' cy='${f1(fy)}' rx='${f1(rad)}' ry='${f1(rad * squash)}' fill='none' stroke='${p.glow}' stroke-opacity='${(strength * 0.08).toFixed(2)}' stroke-width='16'/>`;
+    }
+    return s;
+  };
+  const fx = W * (0.3 + 0.4 * r()), fy = CLAUDE_H * (0.42 + 0.28 * r());
+  over += rings(fx, fy, 36 + Math.floor(r() * 8), Math.max(1400, W * 0.9), 1);
+  const fx2 = W - fx + (r() - 0.5) * 300, fy2 = CLAUDE_H * (0.2 + 0.5 * r());
+  over += rings(fx2, fy2, 18, 620, 0.55);
+  for (let i = 0; i < 10; i++) {
+    const y = 80 + i * 80 + r() * 30, a = 60 + r() * 140;
+    body += `<path d='M-50 ${f1(y)} C 450 ${f1(y - a)}, 1000 ${f1(y + a)}, 1650 ${f1(y - a / 2)}' fill='none' stroke='#fff' stroke-opacity='${(0.05 + r() * 0.1).toFixed(2)}' stroke-width='1'/>`;
+  }
+  return { defs, body, over };
+};
+CLAUDE_MODES.orbs = (p, r, W) => {
+  let defs = `<radialGradient id='ob' cx='.5' cy='.5' r='.5'><stop offset='0' stop-color='${p.rib[1]}' stop-opacity='.06'/><stop offset='.62' stop-color='${p.rib[0]}' stop-opacity='.16'/><stop offset='.9' stop-color='#fff' stop-opacity='.42'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>`;
+  defs += `<radialGradient id='obB' cx='.66' cy='.86' r='.5'><stop offset='0' stop-color='${p.rib[0]}' stop-opacity='.5'/><stop offset='1' stop-color='${p.rib[0]}' stop-opacity='0'/></radialGradient>`;
+  defs += `<linearGradient id='obH' x1='0' y1='0' x2='1' y2='0'><stop offset='0' stop-color='#fff' stop-opacity='.75'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></linearGradient>`;
+  defs += `<filter id='obF' x='-30%' y='-30%' width='160%' height='160%'><feGaussianBlur stdDeviation='9'/></filter>`;
+  let body = '', over = '';
+  for (let i = 0; i < 9; i++) {
+    const y = 60 + i * 95 + r() * 40, a = 60 + r() * 140;
+    body += `<path d='M-50 ${f1(y)} C 450 ${f1(y - a)}, 1000 ${f1(y + a)}, 1650 ${f1(y - a / 2)}' fill='none' stroke='#fff' stroke-opacity='${(0.05 + r() * 0.1).toFixed(2)}' stroke-width='1'/>`;
+  }
+  over += `<g filter='url(#obF)'>`;
+  const nFar = Math.max(7, Math.round(7 * W / CLAUDE_DW));
+  for (let i = 0; i < nFar; i++) {
+    const cx = r() * W, cy = r() * CLAUDE_H, rad = 110 + r() * 150;
+    over += `<circle cx='${f1(cx)}' cy='${f1(cy)}' r='${f1(rad)}' fill='url(#ob)' opacity='${(0.55 + r() * 0.3).toFixed(2)}'/>`;
+  }
+  over += '</g>';
+  const n = Math.max(10, Math.round((13 + Math.floor(r() * 6)) * W / CLAUDE_DW));
+  for (let i = 0; i < n; i++) {
+    const cx = r() * W, cy = r() * CLAUDE_H, rad = 22 + Math.pow(r(), 1.8) * 120;
+    const o = (0.7 + r() * 0.3).toFixed(2);
+    over += `<circle cx='${f1(cx)}' cy='${f1(cy)}' r='${f1(rad)}' fill='url(#ob)' opacity='${o}'/>`;
+    over += `<circle cx='${f1(cx)}' cy='${f1(cy)}' r='${f1(rad)}' fill='url(#obB)' opacity='${o}'/>`;
+    over += `<circle cx='${f1(cx)}' cy='${f1(cy)}' r='${f1(rad)}' fill='none' stroke='#fff' stroke-opacity='.28' stroke-width='1.2'/>`;
+    const hx = cx - rad * 0.3, hy = cy - rad * 0.46;
+    over += `<ellipse cx='${f1(hx)}' cy='${f1(hy)}' rx='${f1(rad * 0.42)}' ry='${f1(rad * 0.2)}' transform='rotate(-32 ${f1(hx)} ${f1(hy)})' fill='url(#obH)'/>`;
+  }
+  return { defs, body, over };
+};
+CLAUDE_MODES.stripes = (p, r, W) => {
+  let defs = '', over = '';
+  for (let k = 0; k < 4; k++) {
+    defs += `<linearGradient id='st${k}' x1='0' y1='0' x2='1' y2='0'><stop offset='0' stop-color='${p.rib[k]}' stop-opacity='0'/><stop offset='${(0.25 + r() * 0.1).toFixed(2)}' stop-color='${p.rib[k]}' stop-opacity='.75'/><stop offset='${(0.5 + r() * 0.1).toFixed(2)}' stop-color='${p.rib[k]}' stop-opacity='.2'/><stop offset='${(0.7 + r() * 0.08).toFixed(2)}' stop-color='${p.rib[k]}' stop-opacity='.65'/><stop offset='1' stop-color='${p.rib[k]}' stop-opacity='0'/></linearGradient>`;
+  }
+  const hd = Math.hypot(W / 2, CLAUDE_H / 2) + 60, ang = -(16 + r() * 18);
+  over += `<g transform='rotate(${f1(ang)} ${f1(W / 2)} ${f1(CLAUDE_H / 2)})'>`;
+  let y = CLAUDE_H / 2 - hd, k = 0;
+  while (y < CLAUDE_H / 2 + hd) {
+    const h = 14 + r() * 120, gap = 20 + r() * 70;
+    over += `<rect x='${f1(W / 2 - hd - 100)}' y='${f1(y)}' width='${f1(2 * hd + 200)}' height='${f1(h)}' fill='url(#st${k % 4})' opacity='${(0.18 + r() * 0.5).toFixed(2)}'/>`;
+    over += `<rect x='${f1(W / 2 - hd - 100)}' y='${f1(y)}' width='${f1(2 * hd + 200)}' height='1.2' fill='#fff' opacity='.35'/>`;
+    y += h + gap; k++;
+  }
+  over += '</g>';
+  return { defs, body: '', over };
+};
+// Claude's build(): draws one wallpaper as an SVG string, sized to
+// the exact aspect ratio of the screen.
+function claudeWallpaperSVG(p, aspect = 16 / 9) {
+  const a = Math.min(3.6, Math.max(0.45, aspect || 16 / 9));
+  const W = Math.round(CLAUDE_H * a), sx = W / CLAUDE_DW;
+  const r = mulberry32(p.seed);
+  for (let i = 0; i < 6; i++) r();
+  const flip = r() < 0.5;
+  const dirs = [[0, 0, 1, 1], [1, 0, 0, 1], [0, 1, 1, 0], [0.15, 0, 0.85, 1], [0, 0.25, 1, 0.75]];
+  const d = dirs[Math.floor(r() * dirs.length)];
+  let defs = `<linearGradient id='bg' x1='${d[0]}' y1='${d[1]}' x2='${d[2]}' y2='${d[3]}'><stop offset='0' stop-color='${p.bg[0]}'/><stop offset='.55' stop-color='${p.bg[1]}'/><stop offset='1' stop-color='${p.bg[2]}'/></linearGradient>`;
+  defs += `<radialGradient id='g1'><stop offset='0' stop-color='${p.glow}' stop-opacity='.85'/><stop offset='1' stop-color='${p.glow}' stop-opacity='0'/></radialGradient>`;
+  const g1x = W * (0.5 + 0.4 * r()), g1y = CLAUDE_H * (0.08 + 0.4 * r()), g1r = 560 + r() * 160;
+  const g2x = W * (0.05 + 0.35 * r()), g2y = CLAUDE_H * (0.62 + 0.33 * r()), g2r = 360 + r() * 140;
+  let body = `<rect width='${W}' height='${CLAUDE_H}' fill='url(#bg)'/>`;
+  body += `<circle cx='${f1(g1x)}' cy='${f1(g1y)}' r='${f1(g1r)}' fill='url(#g1)'/>`;
+  body += `<circle cx='${f1(g2x)}' cy='${f1(g2y)}' r='${f1(g2r)}' fill='url(#g1)' opacity='.5'/>`;
+  const m = CLAUDE_MODES[p.mode](p, r, W);
+  defs += m.defs;
+  body += `<g transform='scale(${sx.toFixed(4)} 1)'>${m.body}</g>${m.over}${claudeDots(r, W, 24)}`;
+  const inner = flip ? `<g transform='translate(${W} 0) scale(-1 1)'>${body}</g>` : body;
+  return `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${W} ${CLAUDE_H}' preserveAspectRatio='xMidYMid slice'><defs>${defs}</defs>${inner}</svg>`;
+}
+
 // Wiring: Random by default; the menu can pin one wallpaper, and the
 // pin (or Random) is remembered. "Your own picture" works like his.
-const wallSel = $("wall");
+// The one wallpaper control is the Settings window's picker (the
+// old footer picker is gone) — wallSel points at it, and the
+// hidden #wallFile input lives beside it in the Settings window.
+const wallSel = $("setWall");
 let wallMode = "random";       // "random" | palette index | "custom"
 let curWall = 0, lastAspect = 0, customURL = null;
 try {
@@ -1586,6 +2967,8 @@ function setCustomWall(url) {
   document.body.style.background = `url("${url}") center / cover no-repeat`;
   const o = $("wallCustomOpt");
   if (o) o.textContent = "Your picture (change…)";
+  const sw = $("setWall");
+  if (sw) sw.value = "custom";
   try { window.localStorage.setItem("atracWallpaperCustom", url); } catch (e) { /* too big: session only */ }
 }
 function applyWallpaper() {
@@ -1594,7 +2977,10 @@ function applyWallpaper() {
     setWall(Math.floor(Math.random() * PALETTES.length));
     return;
   }
-  setWall(parseInt(wallMode, 10));
+  const wi = parseInt(wallMode, 10);
+  // Guard: a stored index outside the current palette list (e.g. from
+  // an older build) falls back to a random wallpaper, never a crash.
+  setWall(wi >= 0 && wi < PALETTES.length ? wi : Math.floor(Math.random() * PALETTES.length));
 }
 if (wallSel) {
   wallSel.value = (wallMode === "custom" && !customURL) ? "random" : String(wallMode);
@@ -1604,6 +2990,7 @@ if (wallSel) {
     wallMode = wallSel.value;
     saveWallMode();
     applyWallpaper();
+    syncSetWallSelect();
   });
 }
 const wallFileEl = $("wallFile");
@@ -1628,3 +3015,361 @@ window.addEventListener("resize", () => {
     if (lastAspect && Math.abs(a - lastAspect) / lastAspect > 0.01) setWall(curWall);
   }, 150);
 });
+
+// ---------------- in-page windows: Playlist & Settings ----------------
+// Windows 7 Aero windows that live in the page (never browser
+// popups): glass frame, title-bar drag, edge/corner resize, and
+// a zoom open/close animation out of / back into the button that
+// opened them (skipped under prefers-reduced-motion).
+function syncSetWallSelect() {
+  const sw = $("setWall");
+  if (sw && wallSel) sw.value = wallSel.value;
+}
+
+const windowZ = { next: 130 };
+// Shared window machinery — title-bar dragging and edge/corner
+// resizing — used by the in-page windows AND by the main window.
+// hooks.onStart(e) runs before any geometry is read and may
+// return false to veto the gesture (the main window uses it to
+// leave its maximized state and to switch from CSS-centered to
+// explicit geometry); hooks.onDone() runs when the gesture ends;
+// hooks.clampGrab keeps the grab offset inside the window (the
+// main window again, after a restore-from-maximized).
+function attachTitlebarDrag(win, hooks = {}) {
+  const tb = win.querySelector(".titlebar");
+  if (!tb) return;
+  tb.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".wbtn")) return;
+    if (hooks.onStart && hooks.onStart(e) === false) return;
+    const r = win.getBoundingClientRect();
+    let gx = e.clientX - r.left, gy = e.clientY - r.top;
+    if (hooks.clampGrab) {
+      gx = Math.max(0, Math.min(r.width, gx));
+      gy = Math.max(0, Math.min(r.height, gy));
+    }
+    const move = (ev) => {
+      win.style.left = Math.max(-r.width + 80,
+        Math.min(window.innerWidth - 80, ev.clientX - gx)) + "px";
+      win.style.top = Math.max(0,
+        Math.min(window.innerHeight - 30, ev.clientY - gy)) + "px";
+    };
+    const up = () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", up);
+      if (hooks.onDone) hooks.onDone();
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+  });
+}
+function attachResizeHandles(win, hooks = {}) {
+  for (const dir of ["n", "s", "e", "w", "ne", "nw", "se", "sw"]) {
+    const h = document.createElement("div");
+    h.className = "wdwin-rz rz-" + dir;
+    win.appendChild(h);
+    h.addEventListener("pointerdown", (e) => {
+      if (hooks.onStart && hooks.onStart(e) === false) return;
+      e.preventDefault();
+      const r0 = win.getBoundingClientRect();
+      const x0 = e.clientX, y0 = e.clientY;
+      const move = (ev) => {
+        const dx = ev.clientX - x0, dy = ev.clientY - y0;
+        let left = r0.left, top = r0.top, width = r0.width, height = r0.height;
+        if (dir.includes("e")) width = Math.max(320, r0.width + dx);
+        if (dir.includes("s")) height = Math.max(180, r0.height + dy);
+        if (dir.includes("w")) { width = Math.max(320, r0.width - dx); left = r0.left + (r0.width - width); }
+        if (dir.includes("n")) { height = Math.max(180, r0.height - dy); top = r0.top + (r0.height - height); }
+        win.style.left = left + "px"; win.style.top = top + "px";
+        win.style.width = width + "px"; win.style.height = height + "px";
+      };
+      const up = () => {
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", up);
+        if (hooks.onDone) hooks.onDone();
+      };
+      document.addEventListener("pointermove", move);
+      document.addEventListener("pointerup", up);
+    });
+  }
+}
+function setupWindow(win, openBtn, defaultRect) {
+  function place() {
+    const r = defaultRect();
+    win.style.left = r.left + "px";
+    win.style.top = r.top + "px";
+    win.style.width = r.width + "px";
+    if (r.height) win.style.height = r.height + "px";
+    win.dataset.placed = "1";
+  }
+  function zoomAnim(fromBtn, opening) {
+    if (reduceMotion) return;
+    const br = fromBtn.getBoundingClientRect();
+    const wr = win.getBoundingClientRect();
+    if (!wr.width) return;
+    const dx = (br.left + br.width / 2) - (wr.left + wr.width / 2);
+    const dy = (br.top + br.height / 2) - (wr.top + wr.height / 2);
+    const sx = Math.max(br.width / wr.width, 0.02);
+    const sy = Math.max(br.height / wr.height, 0.02);
+    const shrunk = `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`;
+    const full = "translate(0px, 0px) scale(1, 1)";
+    win.animate(
+      opening
+        ? [{ transform: shrunk, opacity: 0.3 }, { transform: full, opacity: 1 }]
+        : [{ transform: full, opacity: 1 }, { transform: shrunk, opacity: 0.3 }],
+      { duration: opening ? 500 : 430, easing: "cubic-bezier(.3,.7,.3,1)" });
+  }
+  function show() {
+    if (!win.dataset.placed) place();
+    win.hidden = false;
+    win.style.zIndex = ++windowZ.next;
+    repaintAllRows();
+    zoomAnim(openBtn, true);
+  }
+  function hide() {
+    if (win.hidden) return;
+    zoomAnim(openBtn, false);
+    if (reduceMotion) { win.hidden = true; return; }
+    // Hide when the zoom finishes; a timer guards engines where
+    // animation events are scarce.
+    let hid = false;
+    const doHide = () => { if (!hid) { hid = true; win.hidden = true; } };
+    const anims = win.getAnimations();
+    if (anims.length) anims[anims.length - 1].finished.then(doHide, doHide);
+    setTimeout(doHide, 500);
+  }
+  openBtn.addEventListener("click", () => { win.hidden ? show() : hide(); });
+  const closeBtn = win.querySelector(".wdwin-close");
+  if (closeBtn) closeBtn.addEventListener("click", hide);
+  win.addEventListener("pointerdown", () => { win.style.zIndex = ++windowZ.next; });
+  // Drag by the title bar, resize from every edge and corner —
+  // the shared window machinery (also used by the main window).
+  attachTitlebarDrag(win);
+  attachResizeHandles(win);
+  return { show, hide };
+}
+
+const playlistWinCtl = setupWindow($("playlistWin"), $("openPlaylist"), () => {
+  const w = Math.min(940, window.innerWidth - 32);
+  const h = Math.min(620, window.innerHeight - 48);
+  return { left: (window.innerWidth - w) / 2, top: (window.innerHeight - h) / 2, width: w, height: h };
+});
+const settingsWinCtl = setupWindow($("settingsWin"), $("openSettings"), () => {
+  // Default size 396×432 — the size Lola settled on (2026-11-24).
+  const w = Math.min(396, window.innerWidth - 32);
+  const h = Math.min(432, window.innerHeight - 48);
+  return { left: Math.max(8, (window.innerWidth - w) / 2 + 70), top: 84, width: w, height: h };
+});
+
+// ---------------- Settings window wiring ----------------
+for (const id of ["setDefaultRung", "setMinRung", "setMaxRung"]) {
+  const sel = $(id);
+  for (const kbps of LADDER_KBPS) {
+    const o = document.createElement("option");
+    o.value = kbps;
+    o.textContent = kbps + " kbps";
+    sel.appendChild(o);
+  }
+}
+// ---------------- Window glass (Aero color) ----------------
+const AERO_SWATCHES = [
+  { name: "Default", hex: null },
+  { name: "Clear", hex: "clear" },
+  { name: "Red", hex: "#c23b2e" },
+  { name: "Orange", hex: "#e07b28" },
+  { name: "Amber", hex: "#e3a81c" },
+  { name: "Green", hex: "#5da332" },
+  { name: "Teal", hex: "#1f9e93" },
+  { name: "Cyan", hex: "#2f9fd8" },
+  { name: "Purple", hex: "#7a4fd0" },
+  { name: "Pink", hex: "#e06fa8" },
+  { name: "Graphite", hex: "#62686e" },
+];
+function applyAeroColor() {
+  const st = settings.aeroStops;
+  const root = document.documentElement.style;
+  for (const [prop, key] of [["--glass-hi", "hi"], ["--glass-lo", "lo"],
+                             ["--glass-hi-b", "hiB"], ["--glass-lo-b", "loB"]]) {
+    if (st) root.setProperty(prop, st[key]);
+    else root.removeProperty(prop); // back to the :root defaults
+  }
+}
+const aeroSwatchWrap = $("aeroSwatches");
+for (const sw of AERO_SWATCHES) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "swatch";
+  b.title = sw.name;
+  b.setAttribute("aria-label", `Glass color: ${sw.name}`);
+  if (sw.hex) {
+    const st = aeroStopsFor(sw.hex);
+    b.style.background = `linear-gradient(180deg, rgb(${st.hi}), rgb(${st.lo}))`;
+    b.dataset.hex = sw.hex;
+  } else {
+    b.style.background = "linear-gradient(180deg, rgb(180,220,255), rgb(110,170,235))";
+    b.dataset.hex = "";
+  }
+  b.addEventListener("click", () => setAeroColor(sw.hex));
+  aeroSwatchWrap.appendChild(b);
+}
+function syncAeroUI() {
+  aeroSwatchWrap.querySelectorAll(".swatch").forEach((b) => {
+    const hex = b.dataset.hex || null;
+    b.classList.toggle("sel", hex === settings.aeroColor);
+    b.setAttribute("aria-pressed", String(hex === settings.aeroColor));
+  });
+  if (typeof settings.aeroColor === "string" && settings.aeroColor.startsWith("#"))
+    $("aeroCustom").value = settings.aeroColor;
+  const slider = $("aeroIntensity");
+  if (document.activeElement !== slider) slider.value = String(settings.aeroIntensity);
+  $("aeroIntensityVal").textContent = `${settings.aeroIntensity}%`;
+}
+function setAeroColor(hex) {
+  settings.aeroColor = hex;
+  settings.aeroStops = aeroStopsFor(hex, settings.aeroIntensity);
+  applyAeroColor();
+  saveSettings();
+  syncAeroUI();
+}
+function setAeroIntensity(n) {
+  settings.aeroIntensity = Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  settings.aeroStops = aeroStopsFor(settings.aeroColor, settings.aeroIntensity);
+  applyAeroColor();
+  saveSettings();
+  syncAeroUI();
+}
+$("aeroCustom").addEventListener("input", (e) => setAeroColor(e.target.value));
+$("aeroIntensity").addEventListener("input", (e) => setAeroIntensity(e.target.value));
+
+// ---------------- Performance (worker counts) ----------------
+function syncWorkerSelects() {
+  const hc = navigator.hardwareConcurrency;
+  const cap = workerCap(hc);
+  for (const [id, key] of [["setEncWorkers", "encodeWorkers"], ["setAuthWorkers", "authorWorkers"]]) {
+    const sel = $(id);
+    sel.innerHTML = "";
+    const auto = document.createElement("option");
+    auto.value = "auto";
+    auto.textContent = "Auto (all cores − 1)";
+    sel.appendChild(auto);
+    for (let n = 1; n <= cap; n++) {
+      const o = document.createElement("option");
+      o.value = String(n);
+      o.textContent = String(n);
+      sel.appendChild(o);
+    }
+    const v = settings[key];
+    sel.value = v === "auto" ? "auto" : String(Math.min(v, cap));
+  }
+  const info = $("workerInfo");
+  if (info) info.textContent =
+    `This machine reports ${hc || "?"} threads → ` +
+    `encode ${resolveWorkerCount(settings.encodeWorkers, hc)}, ` +
+    `author ${resolveWorkerCount(settings.authorWorkers, hc)} workers. ` +
+    `Changes apply to the next build.`;
+}
+
+function syncSettingsUI() {
+  $("setMode").value = settings.mode;
+  $("setDefaultRung").value = String(settings.defaultKbps);
+  $("setMinRung").value = String(settings.minKbps);
+  $("setMaxRung").value = String(settings.maxKbps);
+  $("setDefaultRow").style.display = settings.mode === "default" ? "" : "none";
+  $("setMixedRow").style.display = settings.mode === "mixed" ? "" : "none";
+  const t = $("patToggle");
+  t.setAttribute("aria-checked", String(settings.patternOn));
+  t.querySelector(".switchtext").textContent = settings.patternOn ? "On" : "Off";
+  $("patFieldWrap").classList.toggle("open", settings.patternOn);
+  if (document.activeElement !== $("patInput")) $("patInput").value = settings.pattern;
+  if (document.activeElement !== $("setGroupBase")) $("setGroupBase").value = settings.groupBase;
+  if (document.activeElement !== $("setDiscName")) $("setDiscName").value = settings.discName;
+  syncAeroUI();
+  syncWorkerSelects();
+}
+function settingsChanged(rerender) {
+  saveSettings();
+  syncSettingsUI();
+  applySettingsToChrome();
+  if (rerender) render();
+  refresh();
+}
+$("setMode").addEventListener("change", (e) => {
+  settings.mode = e.target.value;
+  settingsChanged(true); // per-track control options follow the mode
+});
+$("setDefaultRung").addEventListener("change", (e) => {
+  settings.defaultKbps = Number(e.target.value);
+  settingsChanged(false);
+});
+$("setMinRung").addEventListener("change", (e) => {
+  settings.minKbps = Number(e.target.value);
+  if (settings.minKbps > settings.maxKbps) settings.maxKbps = settings.minKbps;
+  settingsChanged(false);
+});
+$("setMaxRung").addEventListener("change", (e) => {
+  settings.maxKbps = Number(e.target.value);
+  if (settings.maxKbps < settings.minKbps) settings.minKbps = settings.maxKbps;
+  settingsChanged(false);
+});
+$("patToggle").addEventListener("click", () => {
+  settings.patternOn = !settings.patternOn;
+  settingsChanged(false);
+});
+$("patInput").addEventListener("input", (e) => {
+  settings.pattern = e.target.value;
+  saveSettings();
+});
+$("setEncWorkers").addEventListener("change", (e) => {
+  settings.encodeWorkers = e.target.value === "auto" ? "auto" : Number(e.target.value);
+  settingsChanged(false);
+});
+$("setAuthWorkers").addEventListener("change", (e) => {
+  settings.authorWorkers = e.target.value === "auto" ? "auto" : Number(e.target.value);
+  settingsChanged(false);
+});
+$("setGroupBase").addEventListener("input", (e) => {
+  settings.groupBase = e.target.value;
+  saveSettings();
+});
+$("setDiscName").addEventListener("input", (e) => {
+  settings.discName = e.target.value;
+  saveSettings();
+  applySettingsToChrome(); // the resting disc label follows at once
+});
+// (The Settings wallpaper picker is populated and wired in the
+// wallpaper section above — it is the single wallpaper control.)
+syncSettingsUI();
+applyAeroColor();
+applySettingsToChrome();
+
+// Dropping files anywhere on the page (outside both library
+// views) opens the playlist window and takes the files in —
+// the drop zones keep their own handlers, and a drop landing
+// elsewhere in the main page's library pane is taken in without
+// popping the window open.
+document.addEventListener("dragover", (e) => {
+  if (e.dataTransfer && [...e.dataTransfer.types].includes("Files"))
+    e.preventDefault();
+});
+document.addEventListener("drop", async (e) => {
+  if (e.target.closest("#playlistWin") || e.target.closest("#drop") ||
+      e.target.closest("#dropMain")) return;
+  if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+  e.preventDefault();
+  if (!e.target.closest("#libraryPane")) playlistWinCtl.show();
+  const items = e.dataTransfer.items;
+  let usedEntries = false;
+  if (items && items.length && typeof items[0].webkitGetAsEntry === "function") {
+    const entries = [...items].map((i) => i.webkitGetAsEntry()).filter(Boolean);
+    if (entries.some((en) => en.isDirectory)) {
+      usedEntries = true;
+      const collected = [], stats = { skipped: 0 };
+      for (const en of entries) await walkEntry(en, 0, collected, stats);
+      addCollected(collected, stats.skipped);
+    }
+  }
+  if (!usedEntries) await addFilesSerial([...e.dataTransfer.files]);
+});
+
+// If a build checkpoint survived (the tab died mid-build), offer
+// its resume now that the page is fully initialized.
+checkCheckpointOffer();

@@ -9,6 +9,9 @@
 //   ivs: [Uint8Array(8)],          // one per track, app-generated
 //   capacitySectors: 360000,
 //   timestamp: {ms, tzOffsetMinutes},
+//   onTrackProgress: optional (index, bytesDone, bytesTotal)
+//     callback from the chunked payload encryption — the output
+//     bytes are identical with or without it.
 // }) -> {iso, files, stats}
 //
 // Every track's payload is DES-CBC encrypted under the genuine
@@ -50,6 +53,7 @@ export function buildDisc(opts) {
     const frameCount = t.frames.length / frameSize;
     const header = headerToBytes({
       frameCount,
+      frameSize,
       blockSeed: blockSeed(discId, i),
       initVector: ivs[i],
       connum: CONNUM,
@@ -59,7 +63,12 @@ export function buildDisc(opts) {
     const atp = new Uint8Array(ATP_OVERHEAD + t.frames.length);
     atp.set(writeTag(t.title, t.artist, t.album), 0);
     atp.set(header, 1024);
-    atp.set(encryptPayload(t.frames, ivs[i]), ATP_OVERHEAD);
+    // opts.onTrackProgress(i, bytesDone, bytesTotal) is optional;
+    // the chunked encryption it enables is byte-identical.
+    atp.set(encryptPayload(t.frames, ivs[i],
+      opts.onTrackProgress
+        ? (done, total) => opts.onTrackProgress(i, done, total)
+        : undefined), ATP_OVERHEAD);
     files.set("/HIFI/" + trackFilename(i + 1), atp);
     frameCounts.push(frameCount);
   });
@@ -73,6 +82,7 @@ export function buildDisc(opts) {
   const sizes = tracks.map((t) => ATP_OVERHEAD + t.frames.length);
   const toc = writeToc({
     frameCounts,
+    frameSizes: tracks.map((t) => t.frameSize ?? FRAME_SIZE),
     groups: groups.map((g) => [g.first, g.last]),
     icv: icv(discId, sizes),
     discId,
